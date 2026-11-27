@@ -126,9 +126,8 @@ A `while` loop does the same inside its iteration loop.
 ## Variants
 
 A variant value is the node itself: `evalExpr (VariantCons ty tag e)` evaluates
-the payload and returns `VariantCons ty tag v`. Its annotation `ty` is the whole
-variant type, set by the type checker, so `==` can compare two variant values
-directly.
+the payload and returns `VariantCons ty tag v`. Its annotation `ty` is set by
+the type checker; the evaluator never reads it.
 
 `match` evaluates the scrutinee and walks the cases from top to bottom. The
 first case whose tag is the value's tag (or `_`) runs. The type checker already

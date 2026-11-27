@@ -212,11 +212,14 @@ Division and remainder by zero are **runtime errors**.
 | `<=` | Less than or equal | `int`, `int` | `bool` |
 | `>` | Greater than | `int`, `int` | `bool` |
 | `>=` | Greater than or equal | `int`, `int` | `bool` |
-| `==` | Equal | any, same type | `bool` |
-| `!=` | Not equal | any, same type | `bool` |
+| `==` | Equal | comparable, same type | `bool` |
+| `!=` | Not equal | comparable, same type | `bool` |
 
-`==` and `!=` work on any pair of values with the **same type**. Comparing an
-`int` to a `bool` is a type error.
+`==` and `!=` need two values of the **same type**, and that type must be comparable.
+The comparable types are `int`, `bool`, `unit`, and records made only of comparable types.
+Lists are not comparable, as in Michelson, and neither is a record that holds one.
+Variants are not comparable either: test them with `match`.
+Comparing an `int` to a `bool` is a type error.
 
 ### Boolean
 
@@ -299,9 +302,10 @@ A comprehension is `[element clause clause …]`. The first clause must be a
 generator (`for name in expression`); later clauses may be generators or
 guards (`if expression`) in any order. `for` and `in` are reserved words.
 
-The type checker accepts lists and comprehensions, as described in [05-type-checker.md](05-type-checker.md),
-and the interpreter evaluates them, as described in [06-interpreter.md](06-interpreter.md#lists).
+The interpreter evaluates lists and comprehensions, as described in [06-interpreter.md](06-interpreter.md#lists).
 `samples/Lists.smartts` is a complete example.
+The type checker gives a list the type `list<T>`, and a comprehension the type `list<B>`, where `B` is the type of its element expression.
+The rules are in [05-type-checker.md](05-type-checker.md).
 
 ### Variants
 
@@ -315,7 +319,9 @@ match (s) {                          // consume a value (a statement)
 ```
 
 A tag without parentheses has payload `unit`. `match` must cover every tag or
-end with `_`, as described in [05-type-checker.md](05-type-checker.md).
+end with `_`.
+The type checker rejects a `match` that misses a tag, repeats a tag, or examines something that is not a variant.
+The rules are in [05-type-checker.md](05-type-checker.md).
 
 ---
 
