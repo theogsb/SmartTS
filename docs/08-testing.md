@@ -29,7 +29,7 @@ The suite is grouped into these top-level test groups:
 | `Interpreter: lists` | `withLocal`, list literals, comprehensions and the JSON codec for lists, on hand-built typed trees |
 
 The end-to-end tests parse, type-check and run a sample.
-The ones that use `samples/Variants.smartts`, `samples/Lists.smartts` and the `match` contract are the acceptance tests of the type-checking work, listed in [10-estrategia-tipagem.md](10-estrategia-tipagem.md).
+The ones that use `samples/Variants.smartts`, `samples/Lists.smartts` and the `match` contract are the acceptance tests of the type-checking work.
 They only pass when the type checker accepts variants, `match`, lists and comprehensions.
 
 ---
