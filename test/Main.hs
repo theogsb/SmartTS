@@ -46,6 +46,7 @@ tests =
     , matchTypeTests
     , comprehensionTypeTests
     , interpreterTests
+    , blockScopeTests
     , listInterpreterTests
     ]
 
@@ -1224,6 +1225,62 @@ interpreterTests = testGroup "Interpreter"
   , testCase "JSON: an unknown tag is rejected" $
       assertBool "expected a decoding error" $
         isLeft (jsonToExprByType (TVariant [("Ok", TInt)]) (object ["Nope" .= (1 :: Int)]))
+  ]
+
+-- Runs the body of `f(n: int)` once and returns the final storage as JSON.
+runBlockScope :: Int -> String -> Either String Value
+runBlockScope n body =
+  fmap (exprToJson . snd) (runContract src (object []) [("f", object ["n" .= n])])
+  where
+    src =
+      "contract S { storage: { out: int }; "
+        ++ "@originate init(): unit { storage.out = 0; return (); } "
+        ++ "@entrypoint f(n: int): unit { " ++ body ++ " return (); } }"
+
+-- A local declared inside a block may shadow the parameter `n`, but only until the block ends.
+blockScopeTests :: TestTree
+blockScopeTests = testGroup "Interpreter: block scope"
+  [ testCase "a val in an if branch does not hide the parameter afterwards" $
+      runBlockScope 7 "if (true) { val n: bool = false; } storage.out = n;"
+        @?= Right (object ["out" .= (7 :: Int)])
+
+  , testCase "a var in an else branch does not hide the parameter afterwards" $
+      runBlockScope 7 "if (false) { } else { var n: int = 99; } storage.out = n;"
+        @?= Right (object ["out" .= (7 :: Int)])
+
+  , testCase "a branch that is a single declaration is also a block" $
+      runBlockScope 7 "if (true) val n: int = 99; storage.out = n;"
+        @?= Right (object ["out" .= (7 :: Int)])
+
+  , testCase "the while condition reads the parameter again on every iteration" $
+      runBlockScope 3 "var i: int = 0; while (i < n) { val n: int = 0; i = i + 1; } storage.out = i;"
+        @?= Right (object ["out" .= (3 :: Int)])
+
+  , testCase "a val in a match case does not hide the parameter afterwards" $
+      runBlockScope 7 "match (#A) { A => { val n: bool = false; } } storage.out = n;"
+        @?= Right (object ["out" .= (7 :: Int)])
+
+  , testCase "a val in a wildcard case does not hide the parameter afterwards" $
+      runBlockScope 7 "match (#A) { _ => { val n: int = 99; } } storage.out = n;"
+        @?= Right (object ["out" .= (7 :: Int)])
+
+  , testCase "a val in a case with a binder does not hide the parameter afterwards" $
+      runBlockScope 7 "match (#A(1)) { A(x) => { val n: int = x; } } storage.out = n;"
+        @?= Right (object ["out" .= (7 :: Int)])
+
+  , testCase "the local shadows the parameter inside its block" $
+      runBlockScope 7 "if (true) { val n: int = 99; storage.out = n; }"
+        @?= Right (object ["out" .= (99 :: Int)])
+
+  , testCase "assignments to outer variables survive if, while and match blocks" $
+      runBlockScope 3
+        ( "var s: int = 0; var i: int = 0; "
+            ++ "if (true) { s = s + 1; } "
+            ++ "while (i < n) { val step: int = 10; s = s + step; i = i + 1; } "
+            ++ "match (#A(100)) { A(x) => { s = s + x; } } "
+            ++ "storage.out = s;"
+        )
+        @?= Right (object ["out" .= (131 :: Int)])
   ]
 
 -- Wraps one entrypoint into a contract, so type-check tests only show what matters.

@@ -154,9 +154,10 @@ if (flag) {
 
 Declaring `var x` or `val x` is rejected if `x` is already a **local** in
 the current environment. But if `x` is only a **parameter**, the declaration
-is allowed and the new local **shadows** the parameter for subsequent
-statements. This mirrors the runtime lookup order: locals are checked before
-parameters.
+is allowed and the new local **shadows** the parameter for the following
+statements of the same block.
+This mirrors the runtime lookup order: locals are checked before parameters.
+When an `if` branch, a `while` body or a `match` case ends, the parameter is visible again, both in the type checker and in the interpreter.
 
 ---
 

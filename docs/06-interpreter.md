@@ -121,6 +121,14 @@ execSequence (s:ss) = do
 
 A `while` loop does the same inside its iteration loop.
 
+### Block scope
+
+An `if` branch, a `while` body and a `match` case are blocks, and each one runs inside `withBlockScope`.
+When the block ends, the locals declared inside it are dropped, while assignments to variables that already existed are kept.
+A local may shadow a parameter, so this is what makes the parameter visible again after the block, as the type checker assumes.
+Each iteration of a `while` is a new block, so the condition never sees a local declared in the body.
+A bare `{ ... }` statement is only a sequence: neither the type checker nor the interpreter opens a scope for it.
+
 ---
 
 ## Variants

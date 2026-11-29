@@ -124,11 +124,11 @@ execStmt (AssignmentStmt lv e) = do
 execStmt (IfStmt cond thenS elseS) = do
   c <- evalExpr cond
   case c of
-    CBool _ True  -> execStmt thenS
+    CBool _ True  -> withBlockScope (execStmt thenS)
     CBool _ False ->
       case elseS of
         Nothing -> return Nothing
-        Just es -> execStmt es
+        Just es -> withBlockScope (execStmt es)
     _ -> interpretBug "if condition was not bool after type check"
 execStmt (WhileStmt cond body) = loop
   where
@@ -137,7 +137,7 @@ execStmt (WhileStmt cond body) = loop
       case c of
         CBool _ False -> return Nothing
         CBool _ True  -> do
-          ret <- execStmt body
+          ret <- withBlockScope (execStmt body)
           case ret of
             Just v  -> return (Just v)
             Nothing -> loop
@@ -151,12 +151,23 @@ execStmt (MatchStmt scrutinee cases) = do
   where
     runCase _ _ [] = interpretBug "no match case applied after type check"
     runCase tag payload (MatchCase pat body : rest) =
-      case pat of
-        PWildcard -> execStmt body
-        PTag t binder
-          | t /= tag -> runCase tag payload rest
-          | Just x <- binder -> withLocal x payload (execStmt body)
-          | otherwise -> execStmt body
+      let runBody = withBlockScope (execStmt body)
+       in case pat of
+            PWildcard -> runBody
+            PTag t binder
+              | t /= tag -> runCase tag payload rest
+              | Just x <- binder -> withLocal x payload runBody
+              | otherwise -> runBody
+
+-- | Run a block (an @if@ branch, a @while@ body or a @match@ case): the locals
+-- declared inside it are dropped afterwards, as in the type checker.
+-- Assignments to names that already existed survive.
+withBlockScope :: EvalM a -> EvalM a
+withBlockScope action = do
+  outer <- gets rtLocals
+  r <- action
+  modify $ \rt -> rt {rtLocals = rtLocals rt `M.intersection` outer}
+  return r
 
 -- | Bind @n@ as an immutable local while running @action@, then give @n@ back the
 -- value it had before. Only @n@ is restored, so assignments to other names survive.

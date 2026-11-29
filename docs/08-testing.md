@@ -25,6 +25,7 @@ The suite is grouped into these top-level test groups:
 | `Type checker: match` | Coverage, bound names and scope of `match` |
 | `Type checker: list comprehension` | Generators, guards, scope of the generator names and the type of the result |
 | `Interpreter` | End-to-end runs of `samples/*.smartts` and the JSON codec for variants |
+| `Interpreter: block scope` | End-to-end runs where locals of `if`, `while` and `match` blocks end with the block and a shadowed parameter comes back |
 | `Interpreter: lists` | `withLocal`, list literals, comprehensions and the JSON codec for lists, on hand-built typed trees |
 
 The end-to-end tests parse, type-check and run a sample.
