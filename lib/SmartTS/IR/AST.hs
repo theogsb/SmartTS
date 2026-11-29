@@ -32,7 +32,7 @@ data Type = TInt
           | TRecord [(Name, Type)]
           | TList Type
           | TVariant [(Name, Type)]
-          | TNever  -- ^ element type of `[]`: no value has it, so it fits any type
+          | TNever
   deriving (Eq, Show)
 
 type Name = String

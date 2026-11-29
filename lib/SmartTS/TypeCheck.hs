@@ -1,5 +1,3 @@
--- | Bidirectional type checking for SmartTS (annotated locals, parameters, returns).
--- Designed to grow: judgments live here; surface 'Type' stays in "AST" until we add variables/schemes.
 module SmartTS.TypeCheck
   ( typeCheckContract
   ) where
@@ -309,7 +307,7 @@ inferExpr (VariantCons () tag payload) = do
   return (VariantCons (TVariant [(tag, exprAnn tpayload)]) tag tpayload)
 inferExpr (ListLit () []) = return (ListLit (TList TNever) [])
 inferExpr (ListLit () (first : rest)) = do
-  tfirst <- inferExpr first -- the first element decides the type
+  tfirst <- inferExpr first
   trest <- mapM inferExpr rest
   zipWithM_
     (\i te -> lift $ expectType ("element " ++ show i ++ " of the list literal") (exprAnn te) (exprAnn tfirst))
@@ -317,8 +315,8 @@ inferExpr (ListLit () (first : rest)) = do
     trest
   return (ListLit (TList (exprAnn tfirst)) (tfirst : trest))
 inferExpr (ListComp () body clauses) = withSavedEnv $ do
-  tclauses <- mapM checkClause clauses -- left to right: a clause sees the generators before it
-  tbody <- inferExpr body -- the body sees all of them
+  tclauses <- mapM checkClause clauses
+  tbody <- inferExpr body
   return (ListComp (TList (exprAnn tbody)) tbody tclauses)
 
 checkClause :: CompClause () -> TcM (CompClause Type)
