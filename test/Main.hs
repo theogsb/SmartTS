@@ -42,15 +42,15 @@ tests =
         , variantParsingTests
         ]
     , typeCheckTests
-    , expectedTypeTests
-    , variantTypeTests
-    , variantConsTests
-    , matchTests
-    , equalityTests
-    , listLiteralTests
-    , comprehensionTests
-    , typedAstTests
+    , variantAndListValueTests
+    , matchTypeTests
+    , comprehensionTypeTests
     , interpreterTests
+    , blockScopeTests
+    , recordEqualityTests
+    , storageInitTests
+    , returnPathTests
+    , recordLiteralTests
     , listInterpreterTests
     ]
 
@@ -481,7 +481,7 @@ typeCheckTests =
     "Type checker"
     [ testCase "Minimal well-typed contract" $
         typeCheckSuccess
-          "contract C { storage: { x: int }; @originate init(): int { return 0; } }"
+          "contract C { storage: { x: int }; @originate init(): int { storage.x = 0; return 0; } }"
     , testCase "Return type mismatch" $
         typeCheckFailure
           "contract C { storage: { x: int }; @originate init(): int { return true; } }"
@@ -516,6 +516,496 @@ typeCheckTests =
                 Record _ [("n", CInt _ 1), ("b", CBool _ True)] -> return ()
                 _ -> assertFailure $ "unexpected storage expr: " ++ show st
     ]
+
+-- Variants and lists: types of values (N3: equality, printing and well-formedness)
+variantAndListValueTests :: TestTree
+variantAndListValueTests = testGroup "Type checker: variant and list values"
+  [ testGroup "Variant types: equality"
+      [ testCase "Two identical variants are the same type" $
+          typeCheckSuccess $ withMethod "a: variant { A | B }" "unit" "val b: variant { A | B } = a; return ();"
+      , testCase "Equality looks inside payloads" $
+          typeCheckSuccess $
+            withMethod "a: variant { Ok(int) | Err }" "unit" "val b: variant { Ok(int) | Err } = a; return ();"
+      , testCase "Records still work next to variants" $
+          typeCheckSuccess $
+            withMethod "a: variant { A | B }" "unit" "val c: { n: int } = { n: 1 }; return ();"
+      , testCase "The order of the tags is part of the type" $
+          typeCheckFailureWith "expected variant { B | A }, inferred variant { A | B }" $
+            withMethod "a: variant { A | B }" "unit" "val b: variant { B | A } = a; return ();"
+      , testCase "Payload types must match" $
+          typeCheckFailureWith "expected variant { Ok(bool) | Err }, inferred variant { Ok(int) | Err }" $
+            withMethod "a: variant { Ok(int) | Err }" "unit" "val b: variant { Ok(bool) | Err } = a; return ();"
+      , testCase "A variant is not a list" $
+          typeCheckFailure $
+            withMethod "a: variant { A | B }" "unit" "val b: list<int> = a; return ();"
+      ]
+
+  , testGroup "Variant types: printing"
+      [ testCase "A tag with payload is written with parentheses, a tag without is bare" $
+          typeCheckFailureWith "expected variant { Ok(int) | Err }, inferred list<int>" $
+            withMethod "q: list<int>" "unit" "val x: variant { Ok(int) | Err } = q; return ();"
+      , testCase "Nested variants and records are printed in full" $
+          typeCheckFailureWith "expected variant { Wrap({a: int, b: bool}) | N }, inferred int" $
+            withMethod "" "unit" "val x: variant { Wrap({ a: int, b: bool }) | N } = 1; return ();"
+      ]
+
+  , testGroup "Conformance (expectType)"
+      [ testCase "A list of another element type does not fit" $
+          typeCheckFailureWith "expected list<bool>, inferred list<int>" $
+            withMethod "q: list<int>" "unit" "val b: list<bool> = q; return ();"
+      , testCase "The element type is compared at any depth" $
+          typeCheckFailureWith "expected list<list<bool>>, inferred list<list<int>>" $
+            withMethod "q: list<list<int>>" "unit" "val b: list<list<bool>> = q; return ();"
+      , testCase "A list of the same type still fits" $
+          typeCheckSuccess $ withMethod "q: list<int>" "unit" "val b: list<int> = q; return ();"
+      , testCase "A record fits when every field fits, in the same order" $
+          typeCheckSuccess $
+            withMethod "r: { a: int, b: list<bool> }" "unit" "val s: { a: int, b: list<bool> } = r; return ();"
+      , testCase "A record with another field type does not fit" $
+          typeCheckFailureWith "expected {a: bool}, inferred {a: int}" $
+            withMethod "r: { a: int }" "unit" "val s: { a: bool } = r; return ();"
+      , testCase "A record with its fields in another order does not fit" $
+          typeCheckFailure $
+            withMethod "r: { a: int, b: int }" "unit" "val s: { b: int, a: int } = r; return ();"
+      , testCase "A record with fewer fields does not fit" $
+          typeCheckFailure $
+            withMethod "r: { a: int, b: int }" "unit" "val s: { a: int } = r; return ();"
+      , testCase "A variant with some of the tags fits one that has them all" $
+          typeCheckSuccess $
+            withMethod "a: variant { A | B }" "unit" "val b: variant { A | B | C } = a; return ();"
+      , testCase "A variant with more tags does not fit one with fewer" $
+          typeCheckFailureWith "expected variant { A | B }, inferred variant { A | B | C }" $
+            withMethod "a: variant { A | B | C }" "unit" "val b: variant { A | B } = a; return ();"
+      , testCase "The tags must keep their relative order" $
+          typeCheckFailure $
+            withMethod "a: variant { B | A }" "unit" "val b: variant { A | B | C } = a; return ();"
+      , testCase "The payload of a tag must fit too" $
+          typeCheckFailure $
+            withMethod "a: variant { A(int) | B }" "unit" "val b: variant { A(bool) | B | C } = a; return ();"
+      , testCase "A list of narrower variants fits a list of wider ones" $
+          typeCheckSuccess $
+            withMethod "q: list<variant { A | B }>" "unit" "val b: list<variant { A | B | C }> = q; return ();"
+      , testCase "A record holding a narrower variant fits a wider one" $
+          typeCheckSuccess $
+            withMethod "r: { s: variant { A | B } }" "unit" "val t: { s: variant { A | B | C } } = r; return ();"
+      , testCase "Every use of a declared type goes through the same rule: return" $
+          typeCheckFailureWith "return value has wrong type: expected list<bool>, inferred list<int>" $
+            withMethod "q: list<int>" "list<bool>" "return q;"
+      , testCase "Every use of a declared type goes through the same rule: assignment" $
+          typeCheckFailureWith "assignment has wrong type" $
+            withMethod "q: list<int>, p: list<bool>" "unit" "var b: list<bool> = p; b = q; return ();"
+      ]
+
+  , testGroup "Constructors #Tag(e)"
+      [ testCase "A constructor with payload fits the variant that has the tag" $
+          typeCheckSuccess $ withMethod "" "unit" "val r: variant { Ok(int) | Err } = #Ok(1); return ();"
+      , testCase "A constructor without payload fits too" $
+          typeCheckSuccess $ withMethod "" "unit" "val r: variant { Ok(int) | Err } = #Err; return ();"
+      , testCase "#Err() is the same as #Err" $
+          typeCheckSuccess $ withMethod "" "unit" "val r: variant { Ok(int) | Err } = #Err(); return ();"
+      , testCase "The same constructor fits two variants that share the tag" $
+          typeCheckSuccess $
+            withMethod "" "unit"
+              "val a: variant { Ok(int) | Err } = #Ok(1); val b: variant { Ok(int) | Pending } = #Ok(2); return ();"
+      , testCase "A nested constructor" $
+          typeCheckSuccess $
+            withMethod "" "unit" "val o: variant { Wrap(variant { A | B }) | N } = #Wrap(#A); return ();"
+      , testCase "The payload is any expression" $
+          typeCheckSuccess $
+            withMethod "n: int" "unit" "val r: variant { Ok(int) | Err } = #Ok(n * 2 + 1); return ();"
+      , testCase "A constructor in a record literal" $
+          typeCheckSuccess $
+            withMethod "" "unit" "val r: { s: variant { A | B } } = { s: #A }; return ();"
+      , testCase "A constructor as a return value" $
+          typeCheckSuccess $ withMethod "" "variant { Some(int) | None }" "return #None;"
+      , testCase "A constructor as an argument of a private method" $
+          typeCheckSuccess $
+            "contract C { storage: { x: int }; g(v: variant { Some(int) | None }): unit { return (); } "
+              ++ "@entrypoint f(): unit { return g(#Some(1)); } }"
+      , testCase "A constructor assigned to the storage" $
+          typeCheckSuccess $
+            "contract C { storage: { v: variant { Some(int) | None } }; "
+              ++ "@originate init(): unit { storage.v = #None; return (); } }"
+      , testCase "The tag is not in the variant" $
+          typeCheckFailureWith "expected variant { Some(int) | None }, inferred variant { Other(int) }" $
+            withMethod "" "unit" "val o: variant { Some(int) | None } = #Other(1); return ();"
+      , testCase "The payload has the wrong type" $
+          typeCheckFailureWith "inferred variant { Some(bool) }" $
+            withMethod "" "unit" "val x: variant { Some(int) | None } = #Some(true); return ();"
+      , testCase "The payload is missing" $
+          typeCheckFailureWith "inferred variant { Some }" $
+            withMethod "" "unit" "val x: variant { Some(int) | None } = #Some; return ();"
+      , testCase "A payload where none is expected" $
+          typeCheckFailureWith "inferred variant { None(int) }" $
+            withMethod "" "unit" "val x: variant { Some(int) | None } = #None(1); return ();"
+      , testCase "A constructor where an int is expected" $
+          typeCheckFailureWith "return value has wrong type: expected int, inferred variant { A }" $
+            withMethod "" "int" "return #A;"
+      , testCase "A wrong tag in a nested constructor" $
+          typeCheckFailure $
+            withMethod "" "unit" "val o: variant { Wrap(variant { A | B }) | N } = #Wrap(#C); return ();"
+      , testCase "A wrong tag as an argument names the argument" $
+          typeCheckFailureWith "argument to `g` has wrong type" $
+            "contract C { storage: { x: int }; g(v: variant { Some(int) | None }): unit { return (); } "
+              ++ "@entrypoint f(): unit { return g(#Other); } }"
+      , testCase "A wrong constructor assigned to the storage" $
+          typeCheckFailureWith "assignment has wrong type" $
+            "contract C { storage: { v: variant { Some(int) | None } }; "
+              ++ "@originate init(): unit { storage.v = #Ok(1); return (); } }"
+      , testCase "The tags keep their order: a constructor does not reorder them" $
+          typeCheckFailure $
+            withMethod "a: variant { B | A }" "unit" "val b: variant { A | B } = a; return ();"
+      ]
+
+  , testGroup "List literal types"
+      [ testCase "A literal fits the list type" $
+          typeCheckSuccess $ withMethod "" "unit" "val xs: list<int> = [1, 2, 3]; return ();"
+      , testCase "One element" $
+          typeCheckSuccess $ withMethod "" "unit" "val xs: list<int> = [1]; return ();"
+      , testCase "The empty list fits any list type" $
+          typeCheckSuccess $ withMethod "" "unit" "val e: list<int> = []; return ();"
+      , testCase "The empty list fits a list of lists, and so does a literal with [] inside" $
+          typeCheckSuccess $ withMethod "" "unit" "val n: list<list<int>> = [[1], []]; return ();"
+      , testCase "The empty list assigned to the storage" $
+          typeCheckSuccess $
+            "contract C { storage: { xs: list<int> }; @originate init(): unit { storage.xs = []; return (); } }"
+      , testCase "The empty list inside a record literal" $
+          typeCheckSuccess $
+            "contract C { storage: { r: { a: list<int>, n: int } }; "
+              ++ "@originate init(): unit { storage.r = { a: [], n: 1 }; return (); } }"
+      , testCase "The empty list as the payload of a constructor" $
+          typeCheckSuccess $
+            withMethod "" "unit" "val o: variant { Some(list<int>) | None } = #Some([]); return ();"
+      , testCase "The empty list as an argument and as a return value" $
+          typeCheckSuccess $
+            "contract C { storage: { x: int }; g(xs: list<int>): list<int> { return []; } "
+              ++ "@entrypoint f(): list<int> { return g([]); } }"
+      , testCase "Elements are arbitrary expressions" $
+          typeCheckSuccess $
+            withMethod "n: int" "unit" "val xs: list<int> = [n, n + 1, n * 2]; return ();"
+      , testCase "Constructors of the same tag in a list" $
+          typeCheckSuccess $
+            withMethod "" "unit" "val xs: list<variant { Ok(int) | Err }> = [#Ok(1), #Ok(2)]; return ();"
+      , testCase "A list of lists with the same type" $
+          typeCheckSuccess $ withMethod "" "unit" "val n: list<list<int>> = [[1, 2], [3]]; return ();"
+      , testCase "The element type does not match the annotation" $
+          typeCheckFailureWith "expected list<bool>, inferred list<int>" $
+            withMethod "" "unit" "val b: list<bool> = [1]; return ();"
+      , testCase "Mixed element types name the position" $
+          typeCheckFailureWith "element 2 of the list literal has wrong type: expected int, inferred bool" $
+            withMethod "" "unit" "val y: list<int> = [1, true]; return ();"
+      , testCase "An error in a later position names that position" $
+          typeCheckFailureWith "element 3 of the list literal has wrong type: expected int, inferred bool" $
+            withMethod "" "unit" "val y: list<int> = [1, 2, true]; return ();"
+      , testCase "A list where a non-list is expected" $
+          typeCheckFailureWith "expected int, inferred list<never>" $
+            withMethod "" "unit" "val n: int = []; return ();"
+      , testCase "The first element decides: different constructors do not mix (limitation)" $
+          typeCheckFailureWith "element 2 of the list literal has wrong type: expected variant { A }, inferred variant { B }" $
+            withMethod "" "unit" "val xs: list<variant { A | B }> = [#A, #B]; return ();"
+      , testCase "The first element decides: [] first, then a list (limitation)" $
+          typeCheckFailureWith "element 2 of the list literal has wrong type: expected list<never>, inferred list<int>" $
+            withMethod "" "unit" "val xs: list<list<int>> = [[], [1]]; return ();"
+      ]
+
+  , testGroup "Equality (== and !=)"
+      [ testCase "Ints" $
+          typeCheckSuccess $ withMethod "" "bool" "return 1 == 1;"
+      , testCase "!= on ints" $
+          typeCheckSuccess $ withMethod "" "bool" "return 1 != 2;"
+      , testCase "Bools" $
+          typeCheckSuccess $ withMethod "n: int" "bool" "return (n > 0) == true;"
+      , testCase "Unit" $
+          typeCheckSuccess $ withMethod "" "bool" "return () == ();"
+      , testCase "Records of basic types" $
+          typeCheckSuccess $ withMethod "" "bool" "return { a: 1 } == { a: 2 };"
+      , testCase "Records with several fields and !=" $
+          typeCheckSuccess $ withMethod "" "bool" "return { a: 1, b: true } != { a: 2, b: false };"
+      , testCase "Nested records" $
+          typeCheckSuccess $ withMethod "" "bool" "return { r: { a: 1 } } == { r: { a: 2 } };"
+      , testCase "The result is a bool and can be combined" $
+          typeCheckSuccess $ withMethod "n: int" "bool" "return n == 1 && n != 2;"
+      , testCase "Two different basic types are still rejected" $
+          typeCheckFailureWith "Equality requires operands of the same type (got int and bool)" $
+            withMethod "" "bool" "return 1 == true;"
+      , testCase "Two records of different types are still rejected" $
+          typeCheckFailureWith "Equality requires operands of the same type" $
+            withMethod "" "bool" "return { a: 1 } == { a: true };"
+      , testCase "Lists are not comparable" $
+          typeCheckFailureWith "Cannot compare values of type list<int> with ==; lists and variants are not comparable" $
+            withMethod "q: list<int>" "bool" "return q == q;"
+      , testCase "!= on lists is refused too" $
+          typeCheckFailureWith "Cannot compare values of type list<int>" $
+            withMethod "q: list<int>" "bool" "return q != q;"
+      , testCase "A list literal is not comparable" $
+          typeCheckFailureWith "Cannot compare values of type list<int>" $
+            withMethod "" "bool" "return [1] == [1];"
+      , testCase "The empty list is not comparable either" $
+          typeCheckFailureWith "Cannot compare values of type list<never>" $
+            withMethod "q: list<int>" "bool" "return [] == q;"
+      , testCase "A list on the right side is refused" $
+          typeCheckFailureWith "Cannot compare values of type list<int>" $
+            withMethod "q: list<int>" "bool" "return 1 == q;"
+      , testCase "Variants are not comparable: use match" $
+          typeCheckFailureWith "Cannot compare values of type variant { Some(int) | None } with ==; lists and variants are not comparable (use match for variants)" $
+            withMethod "p: variant { Some(int) | None }" "bool" "return p == p;"
+      , testCase "!= on variants is refused too" $
+          typeCheckFailureWith "variants are not comparable" $
+            withMethod "p: variant { A | B }" "bool" "return p != p;"
+      , testCase "A constructor on each side: each side has a type, but a variant is not comparable" $
+          typeCheckFailureWith "Cannot compare values of type variant { Ok(int) }" $
+            withMethod "" "bool" "return #Ok(1) == #Ok(1);"
+      , testCase "A variable against a constructor says variants are not comparable" $
+          typeCheckFailureWith "variants are not comparable" $
+            withMethod "p: variant { Some(int) | None }" "bool" "return p == #None;"
+      , testCase "A record that holds a list is not comparable" $
+          typeCheckFailureWith "Cannot compare values of type {xs: list<int>}" $
+            withMethod "r: { xs: list<int> }" "bool" "return r == r;"
+      , testCase "A record that holds a variant is not comparable" $
+          typeCheckFailureWith "Cannot compare values of type {s: variant { A | B }}" $
+            withMethod "r: { s: variant { A | B } }" "bool" "return r == r;"
+      ]
+
+  , testGroup "Well-formedness"
+      [ testCase "A repeated tag in a local is rejected" $
+          typeCheckFailureWith "duplicate tag `A` in variant { A | A }" $
+            withMethod "a: variant { A | B }" "unit" "val x: variant { A | A } = a; return ();"
+      , testCase "The message says where the type was written" $
+          typeCheckFailureWith "Local `x` has an ill-formed type" $
+            withMethod "a: variant { A | B }" "unit" "var x: variant { A | A } = a; return ();"
+      , testCase "A repeated tag in a parameter is rejected" $
+          typeCheckFailureWith "Parameter `a` has an ill-formed type: duplicate tag `A`" $
+            withMethod "a: variant { A | A }" "unit" "return ();"
+      , testCase "A repeated tag in the return type is rejected" $
+          typeCheckFailureWith "Return type of method `f` has an ill-formed type" $
+            withMethod "a: variant { A | B }" "variant { A | A }" "return a;"
+      , testCase "A repeated tag in a storage field is rejected, at any depth" $
+          typeCheckFailureWith "Storage field `xs` has an ill-formed type: duplicate tag `A`" $
+            "contract C { storage: { xs: list<{ v: variant { A | A } }> }; @originate init(): unit { return (); } }"
+      , testCase "A repeated field in a record is rejected too" $
+          typeCheckFailureWith "duplicate field `a` in {a: int, a: bool}" $
+            withMethod "" "unit" "val r: { a: int, a: bool } = { a: 1, a: true }; return ();"
+      , testCase "A well-formed nested type is accepted" $
+          typeCheckSuccess $
+            "contract C { storage: { xs: list<{ v: variant { A | B } }> }; @originate init(): unit { storage.xs = []; return (); } }"
+      ]
+  ]
+
+-- Variants: the type rules of `match` (N8)
+matchTypeTests :: TestTree
+matchTypeTests = testGroup "Type checker: match"
+  [ testGroup "Accepted"
+      [ testCase "A case for every tag, with and without a binder" $
+          typeCheckSuccess $
+            withMethod "v: variant { A(int) | B }" "int"
+              "match (v) { A(n) => { return n; } B => { return 0; } } return 0;"
+      , testCase "A wildcard covers the tags that are not named" $
+          typeCheckSuccess $
+            withMethod "v: variant { A(int) | B | C }" "int"
+              "match (v) { A(n) => { return n; } _ => { return 0; } } return 0;"
+      , testCase "A wildcard alone is exhaustive" $
+          typeCheckSuccess $
+            withMethod "v: variant { A | B }" "int" "match (v) { _ => { return 1; } } return 0;"
+      , testCase "The cases may come in any order" $
+          typeCheckSuccess $
+            withMethod "v: variant { A | B }" "int" "match (v) { B => { return 2; } A => { return 1; } } return 0;"
+      , testCase "The payload keeps its type: a record payload can be read by field" $
+          typeCheckSuccess $
+            withMethod "v: variant { Rect({ w: int, h: int }) | Empty }" "int"
+              "match (v) { Rect(d) => { return d.w * d.h; } Empty => { return 0; } } return 0;"
+      , testCase "The binder has the type of the payload" $
+          typeCheckSuccess $
+            withMethod "v: variant { A(int) | B }" "int"
+              "match (v) { A(n) => { val m: int = n + 1; return m; } B => { return 0; } } return 0;"
+      , testCase "A tag without payload may still be given a name: it has type unit" $
+          typeCheckSuccess $
+            withMethod "v: variant { A | B }" "unit"
+              "match (v) { A(u) => { val w: unit = u; } B => { return (); } } return ();"
+      , testCase "The binder shadows a parameter only inside the case" $
+          typeCheckSuccess $
+            withMethod "n: bool, v: variant { A(int) | B }" "bool"
+              "match (v) { A(n) => { val k: int = n; } B => { return true; } } val b: bool = n; return b;"
+      , testCase "The scrutinee may be a storage field, as in samples/Variants.smartts" $
+          typeCheckSuccess $
+            "contract C { storage: { s: variant { A(int) | B } }; @originate init(): unit { storage.s = #B; return (); } "
+              ++ "@entrypoint f(): int { match (storage.s) { A(n) => { return n; } B => { return 0; } } return 0; } }"
+      , testCase "A constructor as scrutinee has only its own tag, so one case is enough" $
+          typeCheckSuccess $
+            withMethod "" "int" "match (#A(1)) { A(n) => { return n; } } return 0;"
+      , testCase "A case after the wildcard is accepted: it never runs, but it is not a type error" $
+          typeCheckSuccess $
+            withMethod "v: variant { A | B }" "int" "match (v) { _ => { return 1; } A => { return 2; } } return 0;"
+      , testCase "The typed tree annotates the scrutinee with the whole variant type" $
+          case parseContractFromString (withMethod "v: variant { A(int) | B }" "int" "match (v) { A(n) => { return n; } B => { return 0; } } return 0;") of
+            Left err -> assertFailure (show err)
+            Right c -> case typeCheckContract c of
+              Left err -> assertFailure err
+              Right (Contract _ _ [MethodDecl _ _ _ _ (SequenceStmt (MatchStmt scrutinee [MatchCase _ (SequenceStmt [ReturnStmt n]), _] : _))]) -> do
+                exprAnn scrutinee @?= TVariant [("A", TInt), ("B", TUnit)]
+                exprAnn n @?= TInt
+              Right other -> assertFailure ("unexpected typed tree: " ++ show other)
+      ]
+
+  , testGroup "Rejected"
+      [ testCase "A tag that is not handled" $
+          typeCheckFailureWith "match is not exhaustive: missing `B`; add those cases or a `_` case." $
+            withMethod "v: variant { A | B }" "int" "match (v) { A => { return 1; } } return 0;"
+      , testCase "Every missing tag is listed, in the order of the type" $
+          typeCheckFailureWith "missing `B`, `C`" $
+            withMethod "v: variant { A | B | C }" "int" "match (v) { A => { return 1; } } return 0;"
+      , testCase "A match with no cases misses every tag" $
+          typeCheckFailureWith "missing `A`" $
+            withMethod "v: variant { A }" "int" "match (v) { } return 0;"
+      , testCase "A tag handled twice" $
+          typeCheckFailureWith "Tag `A` is handled more than once in this match." $
+            withMethod "v: variant { A | B }" "int" "match (v) { A => { return 1; } A => { return 2; } B => { return 3; } } return 0;"
+      , testCase "A tag handled twice is an error even with a wildcard" $
+          typeCheckFailureWith "Tag `A` is handled more than once in this match." $
+            withMethod "v: variant { A | B }" "int" "match (v) { A => { return 1; } A => { return 2; } _ => { return 3; } } return 0;"
+      , testCase "A tag that is not in the variant" $
+          typeCheckFailureWith "Tag `Z` is not part of variant { A | B }." $
+            withMethod "v: variant { A | B }" "int" "match (v) { A => { return 1; } Z => { return 2; } _ => { return 3; } } return 0;"
+      , testCase "The scrutinee must be a variant: int" $
+          typeCheckFailureWith "match scrutinee must be a variant, but it has type int." $
+            withMethod "n: int" "int" "match (n) { _ => { return 1; } } return 0;"
+      , testCase "The scrutinee must be a variant: list" $
+          typeCheckFailureWith "match scrutinee must be a variant, but it has type list<int>." $
+            withMethod "q: list<int>" "int" "match (q) { _ => { return 1; } } return 0;"
+      , testCase "The scrutinee is checked before the cases" $
+          typeCheckFailureWith "Unknown variable `nope`" $
+            withMethod "" "int" "match (nope) { _ => { return 1; } } return 0;"
+      , testCase "The binder is not visible after the match" $
+          typeCheckFailureWith "Unknown variable `n`" $
+            withMethod "v: variant { A(int) | B }" "int"
+              "match (v) { A(n) => { return n; } B => { return 0; } } return n;"
+      , testCase "A binder from one case is not visible in the next" $
+          typeCheckFailureWith "Unknown variable `n`" $
+            withMethod "v: variant { A(int) | B }" "int"
+              "match (v) { A(n) => { return n; } B => { return n; } } return 0;"
+      , testCase "A local declared inside a case does not escape" $
+          typeCheckFailureWith "Unknown variable `k`" $
+            withMethod "v: variant { A(int) | B }" "int"
+              "match (v) { A(n) => { val k: int = n; } B => { return 0; } } return k;"
+      , testCase "The binder is immutable" $
+          typeCheckFailureWith "Cannot assign to immutable val `n`" $
+            withMethod "v: variant { A(int) | B }" "int"
+              "match (v) { A(n) => { n = 2; } B => { return 0; } } return 0;"
+      , testCase "The binder is typed with the payload, not with the whole variant" $
+          typeCheckFailureWith "initializer of val `b` has wrong type: expected bool, inferred int" $
+            withMethod "v: variant { A(int) | B }" "int"
+              "match (v) { A(n) => { val b: bool = n; } B => { return 0; } } return 0;"
+      , testCase "The body of a case is type checked" $
+          typeCheckFailureWith "return value has wrong type: expected int, inferred bool" $
+            withMethod "v: variant { A | B }" "int" "match (v) { A => { return true; } B => { return 0; } } return 0;"
+      , testCase "The body of the wildcard case is type checked" $
+          typeCheckFailureWith "return value has wrong type: expected int, inferred bool" $
+            withMethod "v: variant { A | B }" "int" "match (v) { _ => { return true; } } return 0;"
+      ]
+  ]
+
+-- Lists: the type rules of list comprehensions (N13)
+comprehensionTypeTests :: TestTree
+comprehensionTypeTests = testGroup "Type checker: list comprehension"
+  [ testGroup "Accepted"
+      [ testCase "One generator: the result is a list of the body type" $
+          typeCheckSuccess $
+            withMethod "q: list<int>" "unit" "val r: list<int> = [x * 2 for x in q]; return ();"
+      , testCase "The element type comes from the body, not from the source" $
+          typeCheckSuccess $
+            withMethod "q: list<int>" "unit" "val r: list<bool> = [x > 0 for x in q]; return ();"
+      , testCase "A guard filters and keeps the element type" $
+          typeCheckSuccess $
+            withMethod "q: list<int>" "unit" "val r: list<int> = [x for x in q if x > 0]; return ();"
+      , testCase "Two generators: the second is checked with the first in scope" $
+          typeCheckSuccess $
+            withMethod "q: list<int>, p: list<int>" "unit" "val r: list<int> = [x + y for x in q for y in p]; return ();"
+      , testCase "A later generator may iterate over an earlier name" $
+          typeCheckSuccess $
+            withMethod "qq: list<list<int>>" "unit" "val r: list<int> = [y for x in qq for y in x]; return ();"
+      , testCase "Guards between generators see the names bound before them" $
+          typeCheckSuccess $
+            withMethod "q: list<int>" "unit" "val r: list<int> = [x + y for x in q if x > 0 for y in q if y > x]; return ();"
+      , testCase "A comprehension inside a comprehension" $
+          typeCheckSuccess $
+            withMethod "q: list<int>" "unit" "val r: list<list<int>> = [[y for y in q] for x in q]; return ();"
+      , testCase "The source may be a literal, a storage field or a call" $
+          typeCheckSuccess $
+            "contract C { storage: { xs: list<int> }; @originate init(): unit { storage.xs = []; return (); } "
+              ++ "@private pick(): list<int> { return [1, 2]; } "
+              ++ "@entrypoint f(): unit { val a: list<int> = [x for x in [1, 2, 3]]; "
+              ++ "val b: list<int> = [x for x in storage.xs]; val c: list<int> = [x for x in pick()]; return (); } }"
+      , testCase "The body may be a constructor: its partial type fits the declared variant" $
+          typeCheckSuccess $
+            withMethod "q: list<int>" "unit" "val r: list<variant { Ok(int) | Err }> = [#Ok(x) for x in q]; return ();"
+      , testCase "An empty source is allowed: the element has type never" $
+          typeCheckSuccess $
+            withMethod "" "unit" "val r: list<int> = [x + 1 for x in []]; return ();"
+      , testCase "The generator name shadows a parameter only inside the comprehension" $
+          typeCheckSuccess $
+            withMethod "x: bool, q: list<int>" "bool" "val r: list<int> = [x + 1 for x in q]; val b: bool = x; return b;"
+      , testCase "The result type can be returned" $
+          typeCheckSuccess $
+            withMethod "q: list<int>" "list<int>" "return [x for x in q];"
+      , testCase "The typed tree: list of the body type, and the name with the element type" $
+          case parseContractFromString (withMethod "q: list<int>" "list<bool>" "return [x > 0 for x in q];") of
+            Left err -> assertFailure (show err)
+            Right c -> case typeCheckContract c of
+              Left err -> assertFailure err
+              Right (Contract _ _ [MethodDecl _ _ _ _ (SequenceStmt [ReturnStmt comp])]) ->
+                case comp of
+                  ListComp ty (Gt _ (Var xTy _) _) [CompGen "x" src] -> do
+                    ty @?= TList TBool
+                    xTy @?= TInt
+                    exprAnn src @?= TList TInt
+                  _ -> assertFailure ("unexpected typed comprehension: " ++ show comp)
+              Right other -> assertFailure ("unexpected typed tree: " ++ show other)
+      ]
+
+  , testGroup "Rejected"
+      [ testCase "The source of a generator must be a list: int" $
+          typeCheckFailureWith "generator `for x in ...` needs a list, but the expression has type int." $
+            withMethod "n: int" "unit" "val r: list<int> = [x for x in n]; return ();"
+      , testCase "The source of a generator must be a list: variant" $
+          typeCheckFailureWith "needs a list, but the expression has type variant { A | B }." $
+            withMethod "v: variant { A | B }" "unit" "val r: list<int> = [1 for x in v]; return ();"
+      , testCase "The guard must be bool" $
+          typeCheckFailureWith "guard of the list comprehension has wrong type: expected bool, inferred int." $
+            withMethod "q: list<int>" "unit" "val r: list<int> = [x for x in q if x + 1]; return ();"
+      , testCase "The generator name is not visible after the comprehension" $
+          typeCheckFailureWith "Unknown variable `x`" $
+            withMethod "q: list<int>" "int" "val r: list<int> = [x for x in q]; return x;"
+      , testCase "A generator does not see its own name in its source" $
+          typeCheckFailureWith "Unknown variable `x`" $
+            withMethod "q: list<int>" "unit" "val r: list<int> = [x for x in x]; return ();"
+      , testCase "A clause does not see the generators that come after it" $
+          typeCheckFailureWith "Unknown variable `y`" $
+            withMethod "q: list<int>" "unit" "val r: list<int> = [x for x in q if y > 0 for y in q]; return ();"
+      , testCase "A generator name may not repeat a local of the method" $
+          typeCheckFailureWith "Duplicate local `x`" $
+            withMethod "q: list<int>" "unit" "val x: int = 1; val r: list<int> = [x for x in q]; return ();"
+      , testCase "Two generators may not use the same name" $
+          typeCheckFailureWith "Duplicate local `x`" $
+            withMethod "q: list<int>" "unit" "val r: list<int> = [x for x in q for x in q]; return ();"
+      , testCase "The body is type checked" $
+          typeCheckFailureWith "right operand of arithmetic operator has wrong type: expected int, inferred bool." $
+            withMethod "q: list<int>" "unit" "val r: list<int> = [x + true for x in q]; return ();"
+      , testCase "The body can only use known names" $
+          typeCheckFailureWith "Unknown variable `z`" $
+            withMethod "q: list<int>" "unit" "val r: list<int> = [z for x in q]; return ();"
+      , testCase "The source is type checked" $
+          typeCheckFailureWith "Unknown variable `nope`" $
+            withMethod "" "unit" "val r: list<int> = [x for x in nope]; return ();"
+      , testCase "A source literal with mixed elements is rejected" $
+          typeCheckFailureWith "element 2 of the list literal has wrong type: expected int, inferred bool." $
+            withMethod "" "unit" "val r: list<int> = [x for x in [1, true]]; return ();"
+      , testCase "The result must fit the declared type" $
+          typeCheckFailureWith "initializer of val `r` has wrong type: expected list<bool>, inferred list<int>." $
+            withMethod "q: list<int>" "unit" "val r: list<bool> = [x for x in q]; return ();"
+      , testCase "A constructor in the body must still fit the declared variant" $
+          typeCheckFailureWith "expected list<variant { Err }>, inferred list<variant { Ok(int) }>" $
+            withMethod "q: list<int>" "unit" "val r: list<variant { Err }> = [#Ok(x) for x in q]; return ();"
+      ]
+  ]
 
 errorTests :: TestTree
 errorTests = testGroup "Error Cases"
@@ -741,654 +1231,304 @@ interpreterTests = testGroup "Interpreter"
         isLeft (jsonToExprByType (TVariant [("Ok", TInt)]) (object ["Nope" .= (1 :: Int)]))
   ]
 
--- Contract whose storage holds a list, with an entrypoint f running @body@.
-withListStorage :: String -> String
-withListStorage body =
-  "contract C { storage: { xs: list<int> }; @entrypoint f(): unit { " ++ body ++ " } }"
+-- Runs the body of `f(n: int)` once and returns the final storage as JSON.
+runBlockScope :: Int -> String -> Either String Value
+runBlockScope n body =
+  fmap (exprToJson . snd) (runContract src (object []) [("f", object ["n" .= n])])
+  where
+    src =
+      "contract S { storage: { out: int }; "
+        ++ "@originate init(): unit { storage.out = 0; return (); } "
+        ++ "@entrypoint f(n: int): unit { " ++ body ++ " return (); } }"
 
--- Note: `{ a: e }.a` is used below to reach the inference mode, where no annotation is given.
-listLiteralTests :: TestTree
-listLiteralTests = testGroup "Type checker: list literals"
+-- A local declared inside a block may shadow the parameter `n`, but only until the block ends.
+blockScopeTests :: TestTree
+blockScopeTests = testGroup "Interpreter: block scope"
+  [ testCase "a val in an if branch does not hide the parameter afterwards" $
+      runBlockScope 7 "if (true) { val n: bool = false; } storage.out = n;"
+        @?= Right (object ["out" .= (7 :: Int)])
+
+  , testCase "a var in an else branch does not hide the parameter afterwards" $
+      runBlockScope 7 "if (false) { } else { var n: int = 99; } storage.out = n;"
+        @?= Right (object ["out" .= (7 :: Int)])
+
+  , testCase "a branch that is a single declaration is also a block" $
+      runBlockScope 7 "if (true) val n: int = 99; storage.out = n;"
+        @?= Right (object ["out" .= (7 :: Int)])
+
+  , testCase "the while condition reads the parameter again on every iteration" $
+      runBlockScope 3 "var i: int = 0; while (i < n) { val n: int = 0; i = i + 1; } storage.out = i;"
+        @?= Right (object ["out" .= (3 :: Int)])
+
+  , testCase "a val in a match case does not hide the parameter afterwards" $
+      runBlockScope 7 "match (#A) { A => { val n: bool = false; } } storage.out = n;"
+        @?= Right (object ["out" .= (7 :: Int)])
+
+  , testCase "a val in a wildcard case does not hide the parameter afterwards" $
+      runBlockScope 7 "match (#A) { _ => { val n: int = 99; } } storage.out = n;"
+        @?= Right (object ["out" .= (7 :: Int)])
+
+  , testCase "a val in a case with a binder does not hide the parameter afterwards" $
+      runBlockScope 7 "match (#A(1)) { A(x) => { val n: int = x; } } storage.out = n;"
+        @?= Right (object ["out" .= (7 :: Int)])
+
+  , testCase "the local shadows the parameter inside its block" $
+      runBlockScope 7 "if (true) { val n: int = 99; storage.out = n; }"
+        @?= Right (object ["out" .= (99 :: Int)])
+
+  , testCase "assignments to outer variables survive if, while and match blocks" $
+      runBlockScope 3
+        ( "var s: int = 0; var i: int = 0; "
+            ++ "if (true) { s = s + 1; } "
+            ++ "while (i < n) { val step: int = 10; s = s + step; i = i + 1; } "
+            ++ "match (#A(100)) { A(x) => { s = s + x; } } "
+            ++ "storage.out = s;"
+        )
+        @?= Right (object ["out" .= (131 :: Int)])
+  ]
+
+-- Writes the whole storage one field at a time, some records in reverse order,
+-- then runs `body` and returns what it left in storage.out.
+-- The storage is read straight from memory, before any trip through JSON.
+runOriginateEquality :: String -> Either String (Maybe TypedExpr)
+runOriginateEquality body = do
+  (_, storage) <- runContract src (object []) []
+  case storage of
+    Record _ fields -> Right (lookup "out" fields)
+    _ -> Left "storage is not a record"
+  where
+    src =
+      "contract E { storage: { p: { x: int, y: int }, q: { x: int, y: int }, "
+        ++ "deep: { inner: { a: int, b: bool }, k: int }, out: bool }; "
+        ++ "@originate init(): unit { "
+        ++ "storage.p.y = 2; storage.p.x = 1; storage.q.x = 1; storage.q.y = 2; "
+        ++ "storage.deep.k = 3; storage.deep.inner.b = true; storage.deep.inner.a = 1; "
+        ++ "storage.out = false; "
+        ++ body
+        ++ " return (); } }"
+
+-- Records assigned one field at a time compare by their values, whatever the order of the writes.
+recordEqualityTests :: TestTree
+recordEqualityTests = testGroup "Interpreter: record equality"
+  [ equalityCase "a record written in the declared order equals a literal" True
+      "storage.out = storage.q == { x: 1, y: 2 };"
+
+  , equalityCase "a record written in reverse order equals a literal" True
+      "storage.out = storage.p == { x: 1, y: 2 };"
+
+  , equalityCase "the literal may be on the left" True
+      "storage.out = { x: 1, y: 2 } == storage.p;"
+
+  , equalityCase "a nested record built field by field equals a literal" True
+      "storage.out = storage.deep == { inner: { a: 1, b: true }, k: 3 };"
+
+  , equalityCase "two records built in different orders are equal" True
+      "storage.out = storage.p == storage.q;"
+
+  , equalityCase "an updated local var equals a record built in storage" True
+      "var r: { x: int, y: int } = { x: 0, y: 0 }; r.y = 2; r.x = 1; storage.out = r == storage.p;"
+
+  , equalityCase "!= is false for equal records" False
+      "storage.out = storage.p != { x: 1, y: 2 };"
+
+  , equalityCase "a different value makes == false" False
+      "storage.out = storage.p == { x: 1, y: 9 };"
+
+  , equalityCase "a different value makes != true" True
+      "storage.out = storage.p != { x: 1, y: 9 };"
+
+  , equalityCase "a different value deep inside is found" False
+      "storage.out = storage.deep == { inner: { a: 1, b: false }, k: 3 };"
+  ]
+  where
+    equalityCase name expected body =
+      testCase name $ runOriginateEquality body @?= Right (Just (CBool TBool expected))
+
+-- A contract whose @originate has the given parameters and body, followed by other methods.
+withOriginate :: String -> String -> String -> String
+withOriginate params body methods =
+  "contract C { storage: { a: int, pos: { x: int, y: int } }; "
+    ++ "@originate init(" ++ params ++ "): unit { " ++ body ++ " } "
+    ++ methods ++ " }"
+
+-- The @originate method must write the whole storage, and each part before reading it.
+storageInitTests :: TestTree
+storageInitTests = testGroup "Type checker: storage initialization"
   [ testGroup "Accepted"
-      [ testCase "Literal annotated by val" $
-          typeCheckSuccess $ withMethod "" "unit" "val xs: list<int> = [1, 2, 3]; return ();"
-      , testCase "One element" $
-          typeCheckSuccess $ withMethod "" "unit" "val xs: list<int> = [1]; return ();"
-      , testCase "Empty list takes its type from the annotation" $
-          typeCheckSuccess $ withMethod "" "unit" "val xs: list<int> = []; return ();"
-      , testCase "Elements are arbitrary expressions" $
-          typeCheckSuccess $ withMethod "x: int" "unit" "val xs: list<int> = [1 + 2, x, x * 2]; return ();"
-      , testCase "Constructors in a list take the element type" $
-          typeCheckSuccess $
-            withMethod "" "unit" "val xs: list<variant { A | B }> = [#A, #B]; return ();"
-      , testCase "Nested lists, including an empty inner list" $
-          typeCheckSuccess $
-            withMethod "" "unit" "val xs: list<list<int>> = [[1, 2], [3], []]; return ();"
-      , testCase "List of records" $
-          typeCheckSuccess $
-            withMethod "" "unit" "val rs: list<{ a: int }> = [{ a: 1 }, { a: 2 }]; return ();"
-      , testCase "Annotated by the return type" $
-          typeCheckSuccess $ withMethod "" "list<int>" "return [1, 2];"
-      , testCase "Empty list annotated by the return type" $
-          typeCheckSuccess $ withMethod "" "list<int>" "return [];"
-      , testCase "Assigned to a storage field" $
-          typeCheckSuccess $ withListStorage "storage.xs = [1, 2]; storage.xs = []; return ();"
-      , testCase "Inside a record literal assigned to storage" $
-          typeCheckSuccess $ withListStorage "storage = { xs: [] }; return ();"
-      , testCase "As a call argument" $
-          typeCheckSuccess $
-            "contract C { storage: { x: int }; @private g(xs: list<int>): int { return 0; } "
-              ++ "@entrypoint f(): unit { val a: int = g([1, 2]); val b: int = g([]); return (); } }"
-      , testCase "Inside a variant payload" $
-          typeCheckSuccess $
-            withMethod "" "unit" "val o: variant { L(list<int>) | N } = #L([1, 2]); return ();"
-      , testCase "Inference: the type comes from the first element" $
-          typeCheckSuccess $
-            withMethod "" "unit" "val xs: list<int> = { a: [1, 2] }.a; return ();"
-      , testCase "Inference: later elements are checked against the first" $
-          typeCheckSuccess $
-            withMethod "x: variant { A | B }" "unit"
-              "val ys: list<variant { A | B }> = { a: [x, #A] }.a; return ();"
+      [ accepts "every field at every depth, one at a time" "" (writeA ++ writePos) ""
+      , accepts "the whole storage at once" "" "storage = { a: 1, pos: { x: 1, y: 2 } };" ""
+      , accepts "a whole nested record" "" (writeA ++ "storage.pos = { x: 1, y: 2 };") ""
+      , accepts "a part may be read after it is written" ""
+          ( writeA ++ "storage.pos.x = storage.a; storage.pos.y = storage.pos.x; "
+              ++ "val s: { a: int, pos: { x: int, y: int } } = storage;"
+          )
+          ""
+      , accepts "a record written field by field may be read whole" ""
+          (writePos ++ "val q: { x: int, y: int } = storage.pos; " ++ writeA)
+          ""
+      , accepts "both branches of an if write it" "on: bool"
+          ("if (on) { storage.a = 1; } else { storage.a = 2; } " ++ writePos)
+          ""
+      , accepts "a branch may return once everything is written" "on: bool"
+          ("if (on) { " ++ writeA ++ writePos ++ "return (); } " ++ writeA ++ writePos)
+          ""
+      , accepts "every case of a match writes it" "v: variant { L | R }"
+          ("match (v) { L => { storage.a = 1; } R => { storage.a = 2; } } " ++ writePos)
+          ""
+      , accepts "cases after the wildcard never run" "v: variant { L | R }"
+          ("match (v) { _ => { storage.a = 1; } L => { } } " ++ writePos)
+          ""
+      , accepts "writes made by a private method count" "" "val u: unit = fill();"
+          ("@private fill(): unit { " ++ writeA ++ writePos ++ "return (); }")
+      , accepts "an expression is checked in evaluation order" ""
+          ("val r: { u: unit, n: int } = { u: setA(), n: storage.a }; " ++ writePos)
+          "@private setA(): unit { storage.a = 1; return (); }"
+      , accepts "a recursive private method may read what was written before the call" ""
+          (writeA ++ "val u: unit = walk(3); " ++ writePos)
+          "@private walk(n: int): unit { if (n > storage.a) { val u: unit = walk(n - 1); } return (); }"
+      , accepts "methods the originate does not call are not restricted" "" (writeA ++ writePos)
+          "@private peek(): int { return storage.a; } @entrypoint f(): int { return storage.pos.x; }"
+      , testCase "an empty storage is assigned as a whole" $
+          typeCheckSuccess "contract C { storage: {}; @originate init(): unit { storage = {}; return (); } }"
+      ]
+  , testGroup "Rejected: not everything is written"
+      [ rejects "a field never written" (unset "`storage.pos`") "" writeA ""
+      , rejects "a nested field never written" (unset "`storage.pos.y`") ""
+          (writeA ++ "storage.pos.x = 1;")
+          ""
+      , rejects "every missing part is listed" (unset "`storage.a`, `storage.pos`") "" "" ""
+      , rejects "an if without else" (unset "`storage.a`") "on: bool"
+          ("if (on) { storage.a = 1; } " ++ writePos)
+          ""
+      , rejects "an early return" (unset "`storage.a`, `storage.pos`") "on: bool"
+          ("if (on) { return (); } " ++ writeA ++ writePos)
+          ""
+      , rejects "one match case does not write it" (unset "`storage.a`") "v: variant { L | R }"
+          ("match (v) { L => { storage.a = 1; } R => { } } " ++ writePos)
+          ""
+      , rejects "a private method that may return early" (unset "`storage.pos`") "on: bool"
+          "val u: unit = fill(on);"
+          ("@private fill(on: bool): unit { " ++ writeA ++ "if (on) { return (); } " ++ writePos ++ "return (); }")
+      , rejects "writes inside a while do not count (it may not run)" (unset "`storage.a`") ""
+          ("var i: int = 0; while (i < 1) { storage.a = 1; i = i + 1; } " ++ writePos)
+          ""
+      , rejects "writes inside a comprehension do not count (limitation)" (unset "`storage.a`") ""
+          ("val l: list<unit> = [setA() for x in [1]]; " ++ writePos)
+          "@private setA(): unit { storage.a = 1; return (); }"
+      , rejects "two complementary ifs are not combined (limitation)" (unset "`storage.a`") "on: bool"
+          ("if (on) { storage.a = 1; } if (!on) { storage.a = 2; } " ++ writePos)
+          ""
+      , rejects "a write at the bottom of a recursion is not seen (limitation)" (unset "`storage.a`") ""
+          (writePos ++ "val u: unit = walk(3);")
+          ( "@private walk(n: int): unit { if (n > 0) { val u: unit = walk(n - 1); return (); } "
+              ++ "storage.a = 1; return (); }"
+          )
+      , testCase "an empty storage still has to be assigned" $
+          typeCheckFailureWith (unset "`storage`")
+            "contract C { storage: {}; @originate init(): unit { return (); } }"
+      ]
+  , testGroup "Rejected: read before it is written"
+      [ rejects "a field" (early "`storage.a`") "" ("storage.pos.x = storage.a; " ++ writeA) ""
+      , rejects "the right side of an assignment" (early "`storage.a`") ""
+          "storage.a = storage.a + 1;"
+          ""
+      , rejects "a record written only in part" (early "`storage.pos`") ""
+          "storage.pos.x = 1; val q: { x: int, y: int } = storage.pos;"
+          ""
+      , rejects "the whole storage" (early "`storage`") ""
+          (writeA ++ "val s: { a: int, pos: { x: int, y: int } } = storage;")
+          ""
+      , rejects "an if condition" (early "`storage.a`") "" "if (storage.a > 0) { }" ""
+      , rejects "a while condition" (early "`storage.a`") "" "while (storage.a > 0) { }" ""
+      , rejects "the body of a comprehension" (early "`storage.a`") ""
+          "val l: list<int> = [storage.a for x in [1]];"
+          ""
+      , rejects "an argument of a call" (early "`storage.a`") "" "val n: int = same(storage.a);"
+          "@private same(n: int): int { return n; }"
+      , rejects "inside a private method, which is named"
+          "`storage.a` is read before it is initialized, in `@originate` method `init` (through `peek`)."
+          "" "val n: int = peek();"
+          "@private peek(): int { return storage.a; }"
+      ]
+  ]
+  where
+    writeA = "storage.a = 1; "
+    writePos = "storage.pos.x = 1; storage.pos.y = 2; "
+    unset paths = "`@originate` method `init` can finish without initializing " ++ paths ++ "."
+    early path = path ++ " is read before it is initialized, in `@originate` method `init`."
+    accepts name params body methods =
+      testCase name $ typeCheckSuccess $ withOriginate params (body ++ " return ();") methods
+    rejects name message params body methods =
+      testCase name $ typeCheckFailureWith message $ withOriginate params (body ++ " return ();") methods
+
+-- A method whose return type is not unit must reach a `return` on every path.
+returnPathTests :: TestTree
+returnPathTests = testGroup "Return on every path"
+  [ testGroup "Accepted"
+      [ accepts "a return at the end" "int" "return 1;"
+      , accepts "a return in both branches of an if" "int"
+          "if (x > 0) { return 1; } else { return 2; }"
+      , accepts "a return in every case of a match" "int"
+          "match (v) { L => { return 1; } R => { return 2; } }"
+      , accepts "cases after the wildcard never run" "int"
+          "match (v) { _ => { return 1; } L => { } }"
+      , accepts "a return inside a nested block" "int" "{ val y: int = 1; return y; }"
+      , accepts "a return after a loop" "int" "while (x > 0) { return 1; } return 0;"
+      , accepts "a unit method needs no return" "unit" "val y: int = 1;"
+      , accepts "a unit method with an empty body" "unit" ""
       ]
   , testGroup "Rejected"
-      [ testCase "Mixed element types, annotated" $
-          typeCheckFailureWith
-            "element 2 of initializer of val `xs` has wrong type: expected int, inferred bool" $
-            withMethod "" "unit" "val xs: list<int> = [1, true]; return ();"
-      , testCase "Wrong element type, first position" $
-          typeCheckFailureWith
-            "element 1 of initializer of val `xs` has wrong type: expected bool, inferred int" $
-            withMethod "" "unit" "val xs: list<bool> = [1]; return ();"
-      , testCase "Mixed element types, inferred" $
-          typeCheckFailureWith
-            "element 2 of the list literal has wrong type: expected int, inferred bool" $
-            withMethod "" "unit" "val xs: list<int> = { a: [1, true] }.a; return ();"
-      , testCase "Error in a nested list names both positions" $
-          typeCheckFailureWith
-            "element 1 of element 2 of initializer of val `xs` has wrong type: expected int, inferred bool" $
-            withMethod "" "unit" "val xs: list<list<int>> = [[1], [true]]; return ();"
-      , testCase "Unknown tag inside a list" $
-          typeCheckFailureWith
-            "element 2 of initializer of val `xs` uses tag `C`, which is not part of variant { A | B }" $
-            withMethod "" "unit" "val xs: list<variant { A | B }> = [#A, #C]; return ();"
-      , testCase "Empty list without an annotation" $
-          typeCheckFailureWith "Cannot infer the element type of `[]`; annotate it" $
-            withMethod "" "unit" "val xs: list<int> = { a: [] }.a; return ();"
-      , testCase "Constructors in a list without an annotation" $
-          typeCheckFailureWith "Cannot infer the type of `#A`" $
-            withMethod "" "unit" "val xs: list<variant { A | B }> = { a: [#A, #B] }.a; return ();"
-      , testCase "Empty list where a non-list is expected" $
-          typeCheckFailureWith
-            "initializer of val `n` has wrong type: expected int, but `[]` builds a list" $
-            withMethod "" "unit" "val n: int = []; return ();"
-      , testCase "Non-empty list where a non-list is expected" $
-          typeCheckFailureWith
-            "initializer of val `n` has wrong type: expected int, inferred list<int>" $
-            withMethod "" "unit" "val n: int = [1, 2]; return ();"
-      , testCase "Empty list compared with a list: the type is found, the comparison is refused" $
-          typeCheckFailureWith "Cannot compare values of type list<int>" $
-            withMethod "xs: list<int>" "bool" "return [] == xs;"
-      , testCase "Same on the right" $
-          typeCheckFailureWith "Cannot compare values of type list<int>" $
-            withMethod "xs: list<int>" "bool" "return xs == [];"
+      [ rejects "an empty body" ""
+      , rejects "an if without else" "if (x > 0) { return 1; }"
+      , rejects "an else branch without return" "if (x > 0) { return 1; } else { }"
+      , rejects "one match case without return" "match (v) { L => { return 1; } R => { } }"
+      , rejects "a return only inside a while, even while (true)" "while (true) { return 1; }"
+      , testCase "a private method is checked too" $
+          typeCheckFailureWith (noReturn "g")
+            "contract C { storage: { a: int }; @private g(): int { if (false) { return 1; } } }"
+      , testCase "the originate method is checked too" $
+          typeCheckFailureWith (noReturn "init")
+            "contract C { storage: { a: int }; @originate init(): int { storage.a = 0; } }"
       ]
+  , testCase "a unit private method that reaches its end returns () and keeps its writes" $
+      fmap (exprToJson . snd)
+        ( runContract
+            ( "contract U { storage: { a: int, u: unit }; "
+                ++ "@originate init(): unit { storage.a = 0; storage.u = touch(); } "
+                ++ "@private touch(): unit { storage.a = 5; } }"
+            )
+            (object [])
+            []
+        )
+        @?= Right (object ["a" .= (5 :: Int), "u" .= Null])
   ]
+  where
+    noReturn name =
+      "Method `" ++ name ++ "` can finish without a `return`, but its return type is int."
+    method ret body =
+      "contract C { storage: { a: int }; "
+        ++ "@entrypoint f(x: int, v: variant { L | R }): " ++ ret ++ " { " ++ body ++ " } }"
+    accepts name ret body = testCase name $ typeCheckSuccess $ method ret body
+    rejects name body = testCase name $ typeCheckFailureWith (noReturn "f") $ method "int" body
 
--- Type-check a contract and apply an assertion to the typed body of its first method.
-typeCheckedBody :: String -> (TypedStmt -> Assertion) -> Assertion
-typeCheckedBody input assertion = case parseContractFromString input of
-  Left err -> assertFailure $ "Parse failed: " ++ show err
-  Right c -> case typeCheckContract c of
-    Left err -> assertFailure $ "Type check failed: " ++ err
-    Right tc -> case contractMethods tc of
-      m : _ -> assertion (methodBody m)
-      [] -> assertFailure "The contract has no methods."
-
--- The other tests only ask whether a contract is accepted. These look at the annotated tree the
--- checker returns, which the interpreter and the code generator consume, and at the scope that is
--- restored after a construct that binds a name.
-typedAstTests :: TestTree
-typedAstTests = testGroup "Type checker: typed tree and scope"
-  [ testGroup "Annotations"
-      [ testCase "A constructor carries the whole expected variant type" $
-          typeCheckedBody (withMethod "" "unit" "val o: variant { Some(int) | None } = #Some(1); return ();") $ \body ->
-            case body of
-              SequenceStmt [ValDeclStmt "o" _ (VariantCons t "Some" (CInt TInt 1)), _]
-                | t == TVariant [("Some", TInt), ("None", TUnit)] -> return ()
-              _ -> assertFailure $ "Unexpected typed body: " ++ show body
-      , testCase "A constructor without payload carries unit in its payload" $
-          typeCheckedBody (withMethod "" "unit" "val o: variant { Some(int) | None } = #None; return ();") $ \body ->
-            case body of
-              SequenceStmt [ValDeclStmt "o" _ (VariantCons _ "None" (Unit TUnit)), _] -> return ()
-              _ -> assertFailure $ "Unexpected typed body: " ++ show body
-      , testCase "An empty list carries the expected list type" $
-          typeCheckedBody (withMethod "" "unit" "val xs: list<int> = []; return ();") $ \body ->
-            case body of
-              SequenceStmt [ValDeclStmt "xs" _ (ListLit (TList TInt) []), _] -> return ()
-              _ -> assertFailure $ "Unexpected typed body: " ++ show body
-      , testCase "A list literal carries list of the element type" $
-          typeCheckedBody (withMethod "" "unit" "val xs: list<int> = [1, 2]; return ();") $ \body ->
-            case body of
-              SequenceStmt [ValDeclStmt "xs" _ (ListLit (TList TInt) [CInt TInt 1, CInt TInt 2]), _] -> return ()
-              _ -> assertFailure $ "Unexpected typed body: " ++ show body
-      , testCase "A comprehension carries the list type, and its parts are annotated" $
-          typeCheckedBody (withMethod "xs: list<int>" "unit" "val bs: list<bool> = [x > 0 for x in xs]; return ();") $ \body ->
-            case body of
-              SequenceStmt
-                [ ValDeclStmt "bs" _
-                    (ListComp (TList TBool) (Gt TBool (Var TInt "x") (CInt TInt 0)) [CompGen "x" (Var (TList TInt) "xs")])
-                , _ ] -> return ()
-              _ -> assertFailure $ "Unexpected typed body: " ++ show body
-      , testCase "A record literal carries the expected record type, with its constructors annotated" $
-          typeCheckedBody (withMethod "" "unit" "val r: { s: variant { A | B } } = { s: #A }; return ();") $ \body ->
-            let v = TVariant [("A", TUnit), ("B", TUnit)]
-             in case body of
-                  SequenceStmt [ValDeclStmt "r" _ (Record (TRecord [("s", tv)]) [("s", VariantCons tc "A" (Unit TUnit))]), _]
-                    | tv == v && tc == v -> return ()
-                  _ -> assertFailure $ "Unexpected typed body: " ++ show body
-      , testCase "A match annotates the scrutinee and the name it binds" $
-          typeCheckedBody (withMethod "r: variant { Ok(int) | Err }" "unit" "match (r) { Ok(v) => { storage.x = v; } Err => { return (); } } return ();") $ \body ->
-            case body of
-              SequenceStmt
-                [ MatchStmt (Var (TVariant [("Ok", TInt), ("Err", TUnit)]) "r")
-                    [ MatchCase (PTag "Ok" (Just "v")) (SequenceStmt [AssignmentStmt _ (Var TInt "v")])
-                    , MatchCase (PTag "Err" Nothing) _ ]
-                , _ ] -> return ()
-              _ -> assertFailure $ "Unexpected typed body: " ++ show body
-      ]
-  , testGroup "Scope is restored"
-      [ testCase "A parameter shadowed by a match binder is back after the match" $
-          typeCheckSuccess $ withMethod "r: variant { Ok(int) | Err }, n: bool" "unit"
-            "match (r) { Ok(n) => { storage.x = n; } Err => { return (); } } val b: bool = n; return ();"
-      , testCase "...with its original type, not the binder's" $
-          typeCheckFailureWith "initializer of val `c` has wrong type: expected int, inferred bool" $
-            withMethod "r: variant { Ok(int) | Err }, n: bool" "unit"
-              "match (r) { Ok(n) => { return (); } Err => { return (); } } val c: int = n; return ();"
-      , testCase "A parameter shadowed by a generator is back after the comprehension" $
-          typeCheckSuccess $ withMethod "n: bool, xs: list<int>" "unit"
-            "val zs: list<int> = [n for n in xs]; val b: bool = n; return ();"
-      , testCase "...with its original type, not the generator's" $
-          typeCheckFailureWith "initializer of val `c` has wrong type: expected int, inferred bool" $
-            withMethod "n: bool, xs: list<int>" "unit"
-              "val zs: list<int> = [n for n in xs]; val c: int = n; return ();"
-      , testCase "A name bound by a match can be bound again after it" $
-          typeCheckSuccess $ withMethod "r: variant { Ok(int) | Err }" "unit"
-            "match (r) { Ok(v) => { return (); } Err => { return (); } } val v: int = 1; return ();"
-      ]
-  , testGroup "Constructors where a bool or a payload is not allowed"
-      [ testCase "A constructor as a comprehension guard" $
-          typeCheckFailureWith "guard of the list comprehension has wrong type: expected bool, but `#A` builds a variant" $
-            withMethod "xs: list<int>" "unit" "val zs: list<variant { A | B }> = [#A for x in xs if #A]; return ();"
-      , testCase "A payload of explicit type unit cannot bind a name, like a missing payload" $
-          typeCheckFailureWith "Tag `A` has no payload, so it cannot bind a name" $
-            withMethod "r: variant { A(unit) | B }" "unit" "match (r) { A(v) => { return (); } _ => { return (); } } return ();"
-      ]
+recordLiteralTests :: TestTree
+recordLiteralTests = testGroup "Type checker: record literals"
+  [ rejects "a repeated field" "val r: bool = { x: 1, x: 2 } == { x: 1, x: 2 };"
+  , rejects "a repeated field with another type" "val n: int = { x: 1, x: true }.x;"
+  , rejects "a repeated field deep inside" "val n: int = { a: { x: 1, x: 2 } }.a.x;"
+  , testCase "the same name at different depths is accepted" $
+      typeCheckSuccess $ withMethod "" "unit" "val n: int = { x: { x: 1 } }.x.x; return ();"
   ]
-
-comprehensionTests :: TestTree
-comprehensionTests = testGroup "Type checker: list comprehensions"
-  [ testGroup "Accepted"
-      [ testCase "Map" $
-          typeCheckSuccess $
-            withMethod "xs: list<int>" "unit" "val zs: list<int> = [x + 1 for x in xs]; return ();"
-      , testCase "Identity" $
-          typeCheckSuccess $
-            withMethod "xs: list<int>" "unit" "val zs: list<int> = [x for x in xs]; return ();"
-      , testCase "Filter" $
-          typeCheckSuccess $
-            withMethod "xs: list<int>" "unit" "val zs: list<int> = [x for x in xs if x > 0]; return ();"
-      , testCase "Two generators" $
-          typeCheckSuccess $
-            withMethod "xs: list<int>, ys: list<int>" "unit"
-              "val zs: list<int> = [x + y for x in xs for y in ys]; return ();"
-      , testCase "Guard uses the first generator, a second generator follows" $
-          typeCheckSuccess $
-            withMethod "xs: list<int>, ys: list<int>" "unit"
-              "val zs: list<int> = [x + y for x in xs if x > 0 for y in ys]; return ();"
-      , testCase "Guard uses both generators" $
-          typeCheckSuccess $
-            withMethod "xs: list<int>, ys: list<int>" "unit"
-              "val zs: list<int> = [x for x in xs for y in ys if x < y]; return ();"
-      , testCase "Element type may differ from the source type" $
-          typeCheckSuccess $
-            withMethod "xs: list<int>" "unit" "val bs: list<bool> = [x > 0 for x in xs]; return ();"
-      , testCase "Source is a list literal" $
-          typeCheckSuccess $
-            withMethod "" "unit" "val zs: list<int> = [x for x in [1, 2, 3]]; return ();"
-      , testCase "A generator over a name bound by an earlier generator" $
-          typeCheckSuccess $
-            withMethod "rows: list<list<int>>" "unit"
-              "val zs: list<int> = [y for row in rows for y in row]; return ();"
-      , testCase "Annotated by the return type" $
-          typeCheckSuccess $ withMethod "xs: list<int>" "list<int>" "return [x for x in xs];"
-      , testCase "Constructor in the body takes the element type" $
-          typeCheckSuccess $
-            withMethod "xs: list<int>" "unit"
-              "val os: list<variant { A | B }> = [#A for x in xs]; return ();"
-      , testCase "Constructor in the body uses the bound name" $
-          typeCheckSuccess $
-            withMethod "xs: list<int>" "unit"
-              "val os: list<variant { Some(int) | None }> = [#Some(x) for x in xs]; return ();"
-      , testCase "Storage on both sides" $
-          typeCheckSuccess $ withListStorage "storage.xs = [x * 2 for x in storage.xs]; return ();"
-      , testCase "As a call argument" $
-          typeCheckSuccess $
-            "contract C { storage: { x: int }; @private g(xs: list<int>): int { return 0; } "
-              ++ "@entrypoint f(xs: list<int>): unit { val a: int = g([x for x in xs]); return (); } }"
-      , testCase "Inference: the element type comes from the body" $
-          typeCheckSuccess $
-            withMethod "xs: list<int>" "unit" "val zs: list<int> = { a: [x + 1 for x in xs] }.a; return ();"
-      , testCase "The generator name is gone after the comprehension" $
-          typeCheckSuccess $
-            withMethod "xs: list<int>" "unit"
-              "val zs: list<int> = [x for x in xs]; val x: int = 1; return ();"
-      , testCase "A generator name may shadow a parameter, like val does" $
-          typeCheckSuccess $
-            withMethod "x: int, xs: list<bool>" "unit" "val bs: list<bool> = [x for x in xs]; return ();"
-      ]
-  , testGroup "Rejected"
-      [ testCase "Generator over a non-list" $
-          typeCheckFailureWith
-            "generator `for x in ...` needs a list, but the expression has type int" $
-            withMethod "n: int" "unit" "val zs: list<int> = [x for x in n]; return ();"
-      , testCase "Guard that is not bool" $
-          typeCheckFailureWith
-            "guard of the list comprehension has wrong type: expected bool, inferred int" $
-            withMethod "xs: list<int>" "unit" "val zs: list<int> = [x for x in xs if x]; return ();"
-      , testCase "Generator name used after the comprehension" $
-          typeCheckFailureWith "Unknown variable `x`" $
-            withMethod "xs: list<int>" "unit"
-              "val zs: list<int> = [x for x in xs]; storage.x = x; return ();"
-      , testCase "Guard uses a name from a generator that comes later" $
-          typeCheckFailureWith "Unknown variable `y`" $
-            withMethod "xs: list<int>, ys: list<int>" "unit"
-              "val zs: list<int> = [x for x in xs if y > 0 for y in ys]; return ();"
-      , testCase "Same name in two generators" $
-          typeCheckFailureWith "Duplicate local `x`" $
-            withMethod "xs: list<int>, ys: list<int>" "unit"
-              "val zs: list<int> = [x for x in xs for x in ys]; return ();"
-      , testCase "Generator name repeats a local" $
-          typeCheckFailureWith "Duplicate local `x`" $
-            withMethod "xs: list<int>" "unit"
-              "val x: int = 1; val zs: list<int> = [x for x in xs]; return ();"
-      , testCase "Body uses an unknown name" $
-          typeCheckFailureWith "Unknown variable `z`" $
-            withMethod "xs: list<int>" "unit" "val zs: list<int> = [z for x in xs]; return ();"
-      , testCase "Unknown source" $
-          typeCheckFailureWith "Unknown variable `nope`" $
-            withMethod "" "unit" "val zs: list<int> = [x for x in nope]; return ();"
-      , testCase "Source is an empty list without an annotation" $
-          typeCheckFailureWith "Cannot infer the element type of `[]`" $
-            withMethod "" "unit" "val zs: list<int> = [x for x in []]; return ();"
-      , testCase "Element type does not match the annotation" $
-          typeCheckFailureWith
-            "element of initializer of val `zs` has wrong type: expected bool, inferred int" $
-            withMethod "xs: list<int>" "unit" "val zs: list<bool> = [x + 1 for x in xs]; return ();"
-      , testCase "Unknown tag in the body" $
-          typeCheckFailureWith
-            "element of initializer of val `os` uses tag `C`, which is not part of variant { A | B }" $
-            withMethod "xs: list<int>" "unit" "val os: list<variant { A | B }> = [#C for x in xs]; return ();"
-      , testCase "Constructor in the body without an annotation" $
-          typeCheckFailureWith "Cannot infer the type of `#A`" $
-            withMethod "xs: list<int>" "unit"
-              "val os: list<variant { A | B }> = { a: [#A for x in xs] }.a; return ();"
-      , testCase "Comprehension where a non-list is expected" $
-          typeCheckFailureWith
-            "initializer of val `n` has wrong type: expected int, inferred list<int>" $
-            withMethod "xs: list<int>" "unit" "val n: int = [x for x in xs]; return ();"
-      , testCase "Comparison: the type is found, the comparison is refused" $
-          typeCheckFailureWith "Cannot compare values of type list<variant { A | B }>" $
-            withMethod "xs: list<int>, ys: list<variant { A | B }>" "bool" "return [#A for x in xs] == ys;"
-      ]
-  ]
-
-equalityTests :: TestTree
-equalityTests = testGroup "Type checker: equality"
-  [ testGroup "Accepted"
-      [ testCase "Variable on the left, constructor on the right" $
-          typeCheckSuccess $ withMethod "x: variant { A | B }" "bool" "return x == #A;"
-      , testCase "Constructor on the left, variable on the right" $
-          typeCheckSuccess $ withMethod "x: variant { A | B }" "bool" "return #A == x;"
-      , testCase "!= is symmetric too" $
-          typeCheckSuccess $ withMethod "x: variant { A | B }" "bool" "val p: bool = x != #B; return #B != x;"
-      , testCase "Constructor with payload, on either side" $
-          typeCheckSuccess $ withMethod "x: variant { Some(int) | None }" "bool"
-            "val p: bool = x == #Some(1); val q: bool = #Some(1) == x; return #None == x;"
-      , testCase "Payload is checked against the variable's type" $
-          typeCheckSuccess $ withMethod "x: variant { Wrap(variant { A | B }) | N }" "bool"
-            "return x == #Wrap(#A);"
-      , testCase "Two variables of the same variant type" $
-          typeCheckSuccess $ withMethod "x: variant { A | B }, y: variant { A | B }" "bool" "return x == y;"
-      , testCase "Records, with or without variants inside" $
-          typeCheckSuccess $ withMethod "r: { a: int, b: bool }, v: { s: variant { A | B } }" "bool"
-            "val p: bool = r == { a: 1, b: true }; val q: bool = { a: 1, b: true } == r; val s: bool = v == { s: #A }; return { s: #B } == v;"
-      , testCase "Two record literals" $
-          typeCheckSuccess $ withMethod "" "bool" "return { a: 1 } == { a: 2 };"
-      , testCase "unit is comparable" $
-          typeCheckSuccess $ withMethod "" "bool" "return () == ();"
-      ]
-  , testGroup "Constructor on one side"
-      [ testCase "Both sides need an expected type" $
-          typeCheckFailureWith "Cannot infer the type of either side of this comparison" $
-            withMethod "" "bool" "return #A == #B;"
-      , testCase "Unknown tag on the right" $
-          typeCheckFailureWith
-            "right operand of equality uses tag `C`, which is not part of variant { A | B }" $
-            withMethod "x: variant { A | B }" "bool" "return x == #C;"
-      , testCase "Unknown tag on the left" $
-          typeCheckFailureWith
-            "left operand of equality uses tag `C`, which is not part of variant { A | B }" $
-            withMethod "x: variant { A | B }" "bool" "return #C == x;"
-      , testCase "Other side is not a variant" $
-          typeCheckFailureWith
-            "right operand of equality has wrong type: expected int, but `#A` builds a variant" $
-            withMethod "x: int" "bool" "return x == #A;"
-      , testCase "Wrong payload type" $
-          typeCheckFailureWith "payload of `#Some` has wrong type: expected int, inferred bool" $
-            withMethod "x: variant { Some(int) | None }" "bool" "return #Some(true) == x;"
-      ]
-  , testGroup "Same type is still required"
-      [ testCase "int and bool keep the existing message" $
-          typeCheckFailureWith "Equality requires operands of the same type (got int and bool)." $
-            withMethod "" "bool" "return 1 == true;"
-      , testCase "Variants with a different tag order are different types" $
-          typeCheckFailureWith
-            "Equality requires operands of the same type (got variant { A | B } and variant { B | A })." $
-            withMethod "x: variant { A | B }, y: variant { B | A }" "bool" "return x == y;"
-      ]
-  , testGroup "Comparable"
-      [ testCase "Lists are not comparable" $
-          typeCheckFailureWith "Cannot compare values of type list<int>" $
-            withMethod "xs: list<int>, ys: list<int>" "bool" "return xs == ys;"
-      , testCase "!= on lists is rejected as well" $
-          typeCheckFailureWith "Cannot compare values of type list<int>" $
-            withMethod "xs: list<int>" "bool" "return xs != xs;"
-      , testCase "A list in a storage field" $
-          typeCheckFailureWith "Cannot compare values of type list<int>" $
-            "contract C { storage: { xs: list<int> }; @entrypoint f(): bool { return storage.xs == storage.xs; } }"
-      , testCase "A list inside a variant payload" $
-          typeCheckFailureWith "Cannot compare values of type variant { A(list<int>) | B }" $
-            withMethod "x: variant { A(list<int>) | B }" "bool" "return x == x;"
-      , testCase "A list inside a record" $
-          typeCheckFailureWith "Cannot compare values of type {n: int, xs: list<int>}" $
-            withMethod "r: { n: int, xs: list<int> }" "bool" "return r == r;"
-      , testCase "Comparable components make a comparable variant" $
-          typeCheckSuccess $ withMethod "x: variant { A({ n: int, b: bool }) | B(unit) }" "bool" "return x == x;"
-      ]
-  ]
-
--- Entrypoint f(r: variant { Ok(int) | Err | Pending(bool) }) running @body@; storage is { x: int }.
-withResult :: String -> String
-withResult = withMethod "r: variant { Ok(int) | Err | Pending(bool) }" "unit"
-
-matchTests :: TestTree
-matchTests = testGroup "Type checker: match"
-  [ testGroup "Accepted"
-      [ testCase "Every tag covered, payload bound with its own type" $
-          typeCheckSuccess $ withResult
-            "match (r) { Ok(v) => { storage.x = v; } Err => { return (); } Pending(b) => { val c: bool = b; } } return ();"
-      , testCase "Every tag covered, no names bound" $
-          typeCheckSuccess $ withResult
-            "match (r) { Ok => { return (); } Err => { return (); } Pending => { return (); } } return ();"
-      , testCase "Wildcard covers the remaining tags" $
-          typeCheckSuccess $ withResult
-            "match (r) { Ok(v) => { storage.x = v; } _ => { return (); } } return ();"
-      , testCase "Wildcard alone" $
-          typeCheckSuccess $ withResult "match (r) { _ => { return (); } } return ();"
-      , testCase "Wildcard that covers nothing extra is allowed" $
-          typeCheckSuccess $ withResult
-            "match (r) { Ok => { return (); } Err => { return (); } Pending => { return (); } _ => { return (); } } return ();"
-      , testCase "Same name can be bound in different cases" $
-          typeCheckSuccess $ withResult
-            "match (r) { Ok(v) => { storage.x = v; } Pending(v) => { val c: bool = v; } Err => { return (); } } return ();"
-      , testCase "A bound name may shadow a parameter, like val does" $
-          typeCheckSuccess $ withMethod "r: variant { Ok(int) | Err }" "unit"
-            "match (r) { Ok(r) => { storage.x = r; } Err => { return (); } } return ();"
-      , testCase "Nested match on a bound payload" $
-          typeCheckSuccess $ withMethod "r: variant { W(variant { A | B }) | N }" "unit"
-            "match (r) { W(inner) => { match (inner) { A => { return (); } B => { return (); } } } N => { return (); } } return ();"
-      , testCase "Scrutinee read from storage" $
-          typeCheckSuccess $ withStateBody
-            "match (storage.estado) { Aberto => { return (); } Fechado => { return (); } } return ();"
-      , testCase "Statements after the match still see the outer names" $
-          typeCheckSuccess $ withResult
-            "match (r) { _ => { return (); } } storage.x = 1; return ();"
-      ]
-  , testGroup "Exhaustiveness"
-      [ testCase "Missing tags are listed by name" $
-          typeCheckFailureWith "match is not exhaustive: missing `Err`, `Pending`" $
-            withResult "match (r) { Ok(v) => { return (); } } return ();"
-      , testCase "A single missing tag" $
-          typeCheckFailureWith "match is not exhaustive: missing `Pending`" $
-            withResult "match (r) { Ok => { return (); } Err => { return (); } } return ();"
-      , testCase "Match without cases" $
-          typeCheckFailureWith "match has no cases" $ withResult "match (r) { } return ();"
-      ]
-  , testGroup "Cases"
-      [ testCase "Tag handled twice" $
-          typeCheckFailureWith "Tag `Err` is handled more than once" $
-            withResult "match (r) { Err => { return (); } Err => { return (); } _ => { return (); } } return ();"
-      , testCase "Tag not in the variant" $
-          typeCheckFailureWith "Tag `Nope` is not part of variant { Ok(int) | Err | Pending(bool) }" $
-            withResult "match (r) { Nope => { return (); } _ => { return (); } } return ();"
-      , testCase "Case after the wildcard" $
-          typeCheckFailureWith "Case `Err` comes after `_` and can never run" $
-            withResult "match (r) { _ => { return (); } Err => { return (); } } return ();"
-      , testCase "Second wildcard" $
-          typeCheckFailureWith "Case `_` comes after `_` and can never run" $
-            withResult "match (r) { _ => { return (); } _ => { return (); } } return ();"
-      ]
-  , testGroup "Scrutinee"
-      [ testCase "Scrutinee is not a variant" $
-          typeCheckFailureWith "match scrutinee must be a variant, but it has type int" $
-            withResult "val n: int = 1; match (n) { _ => { return (); } } return ();"
-      , testCase "Scrutinee cannot be inferred" $
-          typeCheckFailureWith "Cannot infer the type of `#A`" $
-            withResult "match (#A) { _ => { return (); } } return ();"
-      ]
-  , testGroup "Bound names"
-      [ testCase "Name on a tag without payload" $
-          typeCheckFailureWith "Tag `Err` has no payload, so it cannot bind a name" $
-            withResult "match (r) { Err(e) => { return (); } _ => { return (); } } return ();"
-      , testCase "Name repeats a local" $
-          typeCheckFailureWith "Duplicate local `n`" $
-            withResult "val n: int = 1; match (r) { Ok(n) => { return (); } _ => { return (); } } return ();"
-      , testCase "Name is not visible after the match" $
-          typeCheckFailureWith "Unknown variable `v`" $
-            withResult "match (r) { Ok(v) => { return (); } _ => { return (); } } storage.x = v; return ();"
-      , testCase "Locals of a case body are not visible after the match" $
-          typeCheckFailureWith "Unknown variable `z`" $
-            withResult "match (r) { Err => { val z: int = 1; } _ => { return (); } } storage.x = z; return ();"
-      , testCase "Bound name is immutable" $
-          typeCheckFailureWith "Cannot assign to immutable val `v`" $
-            withResult "match (r) { Ok(v) => { v = 2; } _ => { return (); } } return ();"
-      , testCase "Bound name has the payload type, so misuse is caught" $
-          typeCheckFailureWith "initializer of val `c` has wrong type: expected bool, inferred int" $
-            withResult "match (r) { Ok(v) => { val c: bool = v; } _ => { return (); } } return ();"
-      ]
-  ]
-
--- Contract whose storage holds a variant, with an entrypoint f running @body@.
-withStateBody :: String -> String
-withStateBody body =
-  "contract C { storage: { estado: variant { Aberto | Fechado } }; @entrypoint f(): unit { " ++ body ++ " } }"
-
-variantConsTests :: TestTree
-variantConsTests = testGroup "Type checker: variant construction"
-  [ testGroup "Accepted"
-      [ testCase "Constructor with payload, annotated by val" $
-          typeCheckSuccess $
-            withMethod "" "unit" "val o: variant { Some(int) | None } = #Some(1); return ();"
-      , testCase "Constructor without payload" $
-          typeCheckSuccess $
-            withMethod "" "unit" "val o: variant { Some(int) | None } = #None; return ();"
-      , testCase "Constructor without payload, written with ()" $
-          typeCheckSuccess $
-            withMethod "" "unit" "val o: variant { Some(int) | None } = #None(); return ();"
-      , testCase "Payload is an arbitrary expression" $
-          typeCheckSuccess $
-            withMethod "" "variant { Ok(int) | Err }" "return #Ok(1 + 2);"
-      , testCase "Annotated by the return type" $
-          typeCheckSuccess $
-            withMethod "" "variant { Ok(int) | Err }" "return #Err;"
-      , testCase "Assigned to a storage field" $
-          typeCheckSuccess $ withStateBody "storage.estado = #Aberto; return ();"
-      , testCase "Inside a record literal assigned to storage" $
-          typeCheckSuccess $ withStateBody "storage = { estado: #Fechado }; return ();"
-      , testCase "Inside a record literal in a val" $
-          typeCheckSuccess $
-            withMethod "" "unit" "val r: { s: variant { A | B } } = { s: #A }; return ();"
-      , testCase "As a call argument" $
-          typeCheckSuccess $
-            "contract C { storage: { x: int }; @private g(o: variant { Some(int) | None }): int { return 0; } "
-              ++ "@entrypoint f(): unit { val r: int = g(#Some(1)); return (); } }"
-      , testCase "Variant nested in a variant payload" $
-          typeCheckSuccess $
-            withMethod "" "unit" "val w: variant { Wrap(variant { A | B }) | N } = #Wrap(#A); return ();"
-      ]
-  , testGroup "Rejected"
-      [ testCase "Tag is not part of the expected type" $
-          typeCheckFailureWith
-            "initializer of val `o` uses tag `Other`, which is not part of variant { Some(int) | None }" $
-            withMethod "" "unit" "val o: variant { Some(int) | None } = #Other(1); return ();"
-      , testCase "Payload has the wrong type" $
-          typeCheckFailureWith "payload of `#Some` has wrong type: expected int, inferred bool" $
-            withMethod "" "unit" "val o: variant { Some(int) | None } = #Some(true); return ();"
-      , testCase "Payload missing where one is expected" $
-          typeCheckFailureWith "payload of `#Some` has wrong type: expected int, inferred unit" $
-            withMethod "" "unit" "val o: variant { Some(int) | None } = #Some; return ();"
-      , testCase "Payload given where none is expected" $
-          typeCheckFailureWith "payload of `#None` has wrong type: expected unit, inferred int" $
-            withMethod "" "unit" "val o: variant { Some(int) | None } = #None(1); return ();"
-      , testCase "Expected type is not a variant" $
-          typeCheckFailureWith
-            "initializer of val `x` has wrong type: expected int, but `#A` builds a variant" $
-            withMethod "" "unit" "val x: int = #A; return ();"
-      , testCase "No expected type to take from" $
-          typeCheckFailureWith "Cannot infer the type of `#A`; annotate it" $
-            withMethod "" "int" "return #A + 1;"
-      , testCase "Wrong tag inside a record literal names the field" $
-          typeCheckFailureWith
-            "field `s` of initializer of val `r` uses tag `C`, which is not part of variant { A | B }" $
-            withMethod "" "unit" "val r: { s: variant { A | B } } = { s: #C }; return ();"
-      , testCase "Wrong payload in a nested constructor" $
-          typeCheckFailureWith "payload of `#A` has wrong type: expected unit, inferred int" $
-            withMethod "" "unit" "val w: variant { Wrap(variant { A | B }) | N } = #Wrap(#A(1)); return ();"
-      ]
-  , testGroup "Record literals against a record type"
-      [ testCase "Field type mismatch points at the field" $
-          typeCheckFailureWith
-            "field `a` of initializer of val `r` has wrong type: expected int, inferred bool" $
-            withMethod "" "unit" "val r: { a: int } = { a: true }; return ();"
-      , testCase "Field names that differ are reported as such" $
-          typeCheckFailureWith
-            "expected {s: variant { A | B }}, but the record literal has fields {t}" $
-            withMethod "" "unit" "val r: { s: variant { A | B } } = { t: #A }; return ();"
-      , testCase "Record literal where a non-record is expected keeps the old message" $
-          typeCheckFailureWith "expected int, inferred {a: int}" $
-            withMethod "" "unit" "val x: int = { a: 1 }; return ();"
-      ]
-  ]
-
--- Contract with a private method g(a: int, b: bool): int and an entrypoint f running @body@.
-withCallBody :: String -> String
-withCallBody body =
-  "contract C { storage: { x: int }; @private g(a: int, b: bool): int { return a; } "
-    ++ "@entrypoint f(): unit { " ++ body ++ " } }"
-
--- Where an expression appears decides the wording of its type error. These tests pin
--- the current messages, so replacing infer-then-compare by checkExpr cannot change them.
-expectedTypeTests :: TestTree
-expectedTypeTests = testGroup "Type checker: expected-type messages"
-  [ testCase "return value" $
-      typeCheckFailureWith "return value has wrong type: expected int, inferred bool" $
-        withMethod "" "int" "return true;"
-  , testCase "val initializer" $
-      typeCheckFailureWith "initializer of val `y` has wrong type: expected int, inferred bool" $
-        withMethod "" "unit" "val y: int = true; return ();"
-  , testCase "var initializer" $
-      typeCheckFailureWith "initializer of var `y` has wrong type: expected int, inferred bool" $
-        withMethod "" "unit" "var y: int = true; return ();"
-  , testCase "assignment to storage field" $
-      typeCheckFailureWith "assignment has wrong type: expected int, inferred bool" $
-        withMethod "" "unit" "storage.x = true; return ();"
-  , testCase "assignment to local var" $
-      typeCheckFailureWith "assignment has wrong type: expected bool, inferred int" $
-        withMethod "" "unit" "var y: bool = true; y = 1; return ();"
-  , testCase "call with correct arguments" $
-      typeCheckSuccess $ withCallBody "val r: int = g(1, true); return ();"
-  , testCase "first call argument" $
-      typeCheckFailureWith "argument to `g` has wrong type: expected int, inferred bool" $
-        withCallBody "val r: int = g(true, true); return ();"
-  , testCase "second call argument" $
-      typeCheckFailureWith "argument to `g` has wrong type: expected bool, inferred int" $
-        withCallBody "val r: int = g(1, 2); return ();"
-  , testCase "call argument errors are reported left to right" $
-      typeCheckFailureWith "argument to `g` has wrong type: expected int, inferred bool" $
-        withCallBody "val r: int = g(true, unknownName); return ();"
-  , testCase "call arity" $
-      typeCheckFailureWith "Function `g` expects 2 argument(s) but got 1." $
-        withCallBody "val r: int = g(1); return ();"
-  , testCase "call result is used with its declared type" $
-      typeCheckFailureWith "initializer of val `r` has wrong type: expected bool, inferred int" $
-        withCallBody "val r: bool = g(1, true); return ();"
-  ]
+  where
+    rejects name body =
+      testCase name $
+        typeCheckFailureWith "Duplicate field `x` in record literal." $
+          withMethod "" "unit" (body ++ " return ();")
 
 -- Wraps one entrypoint into a contract, so type-check tests only show what matters.
 withMethod :: String -> String -> String -> String
 withMethod params ret body =
   "contract C { storage: { x: int }; @entrypoint f(" ++ params ++ "): " ++ ret ++ " { " ++ body ++ " } }"
-
-variantTypeTests :: TestTree
-variantTypeTests = testGroup "Type checker: variant types"
-  [ testGroup "Equality"
-      [ testCase "Same variant type is accepted" $
-          typeCheckSuccess $
-            withMethod "x: variant { A | B }" "unit" "val y: variant { A | B } = x; return ();"
-      , testCase "Variant nested in record and list is accepted" $
-          typeCheckSuccess $
-            withMethod "x: { s: list<variant { A(int) | B }> }" "unit"
-              "val y: { s: list<variant { A(int) | B }> } = x; return ();"
-      , testCase "Tag order is part of the type" $
-          typeCheckFailureWith "expected variant { B | A }, inferred variant { A | B }" $
-            withMethod "x: variant { A | B }" "unit" "val y: variant { B | A } = x; return ();"
-      , testCase "Payload type is part of the type" $
-          typeCheckFailureWith "expected variant { A(bool) | B }, inferred variant { A(int) | B }" $
-            withMethod "x: variant { A(int) | B }" "unit" "val y: variant { A(bool) | B } = x; return ();"
-      ]
-  , testGroup "Well-formedness"
-      [ testCase "Duplicate tag in a storage field" $
-          typeCheckFailureWith "Storage field `s` has an ill-formed type: duplicate tag `A` in variant { A | A }" $
-            "contract C { storage: { s: variant { A | A } }; @entrypoint f(): unit { return (); } }"
-      , testCase "Duplicate tag in a parameter" $
-          typeCheckFailureWith "Parameter `p` has an ill-formed type: duplicate tag `A`" $
-            withMethod "p: variant { A | A }" "unit" "return ();"
-      , testCase "Duplicate tag in a return type" $
-          typeCheckFailureWith "Return type of method `f` has an ill-formed type: duplicate tag `A`" $
-            withMethod "" "variant { A | A }" "return ();"
-      , testCase "Duplicate tag in a val type" $
-          typeCheckFailureWith "Local `y` has an ill-formed type: duplicate tag `A`" $
-            withMethod "x: variant { A | B }" "unit" "val y: variant { A | A } = x; return ();"
-      , testCase "Duplicate tag in a var type" $
-          typeCheckFailureWith "Local `y` has an ill-formed type: duplicate tag `A`" $
-            withMethod "x: variant { A | B }" "unit" "var y: variant { A | A } = x; return ();"
-      , testCase "Duplicate field in a record type" $
-          typeCheckFailureWith "duplicate field `a` in {a: int, a: bool}" $
-            withMethod "" "unit" "val r: { a: int, a: bool } = { a: 1, a: true }; return ();"
-      , testCase "Duplicate field nested in a variant payload" $
-          typeCheckFailureWith "duplicate field `a` in {a: int, a: bool}" $
-            withMethod "x: variant { A({ a: int, a: bool }) | B }" "unit" "return ();"
-      , testCase "Duplicate tag nested in a list" $
-          typeCheckFailureWith "duplicate tag `A` in variant { A | A }" $
-            withMethod "x: list<variant { A | A }>" "unit" "return ();"
-      , testCase "Same tag at different nesting levels is allowed" $
-          typeCheckSuccess $
-            withMethod "x: variant { A(variant { A | B }) | B }" "unit" "return ();"
-      , testCase "Same field name at different nesting levels is allowed" $
-          typeCheckSuccess $
-            withMethod "x: { a: { a: int } }" "unit" "return ();"
-      ]
-  ]
 
 runtimeWithLocals :: [(Name, Binding)] -> Runtime
 runtimeWithLocals ls = Runtime

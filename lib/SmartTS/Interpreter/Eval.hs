@@ -4,6 +4,7 @@
 module SmartTS.Interpreter.Eval where
 
 import Control.Monad.State
+import Data.List (sortOn)
 import qualified Data.Map.Strict as M
 import SmartTS.IR.AST
 import SmartTS.Interpreter.Runtime
@@ -19,7 +20,7 @@ evalExpr e@(Unit _)    = return e
 evalExpr (StorageExpr _) = do
   rt <- get
   case rtStorage rt of
-    Nothing -> return (Unit TUnit)
+    Nothing -> interpretBug "storage was read before its first write after type check"
     Just s  -> return s
 evalExpr (Var _ n) = do
   rt <- get
@@ -58,8 +59,8 @@ evalExpr (Mod _ a b) = do
   x <- evalInt a
   y <- evalInt b
   if y == 0 then lift (Left "Modulo by zero.") else return (CInt TInt (x `mod` y))
-evalExpr (Eq  _ a b) = CBool TBool <$> ((==) <$> evalExpr a <*> evalExpr b)
-evalExpr (Neq _ a b) = CBool TBool <$> ((/=) <$> evalExpr a <*> evalExpr b)
+evalExpr (Eq  _ a b) = CBool TBool <$> (valuesEqual <$> evalExpr a <*> evalExpr b)
+evalExpr (Neq _ a b) = CBool TBool . not <$> (valuesEqual <$> evalExpr a <*> evalExpr b)
 evalExpr (Lt  _ a b) = intCmp a b (<)
 evalExpr (Lte _ a b) = intCmp a b (<=)
 evalExpr (Gt  _ a b) = intCmp a b (>)
@@ -78,8 +79,12 @@ evalExpr (Call _ name args) = do
   -- Propagate storage mutations from the called method back to the caller.
   modify $ \r -> r {rtStorage = rtStorage innerRt'}
   case mRet of
-    Nothing -> interpretBug ("method `" ++ name ++ "` did not return a value after type check")
     Just v  -> return v
+    -- Only a unit method may reach its end without a `return`.
+    Nothing
+      | methodReturnType m == TUnit -> return (Unit TUnit)
+      | otherwise ->
+          interpretBug ("method `" ++ name ++ "` did not return a value after type check")
     
 -- Lists
 evalExpr (ListLit ty es) = ListLit ty <$> mapM evalExpr es
@@ -124,11 +129,11 @@ execStmt (AssignmentStmt lv e) = do
 execStmt (IfStmt cond thenS elseS) = do
   c <- evalExpr cond
   case c of
-    CBool _ True  -> execStmt thenS
+    CBool _ True  -> withBlockScope (execStmt thenS)
     CBool _ False ->
       case elseS of
         Nothing -> return Nothing
-        Just es -> execStmt es
+        Just es -> withBlockScope (execStmt es)
     _ -> interpretBug "if condition was not bool after type check"
 execStmt (WhileStmt cond body) = loop
   where
@@ -137,7 +142,7 @@ execStmt (WhileStmt cond body) = loop
       case c of
         CBool _ False -> return Nothing
         CBool _ True  -> do
-          ret <- execStmt body
+          ret <- withBlockScope (execStmt body)
           case ret of
             Just v  -> return (Just v)
             Nothing -> loop
@@ -151,12 +156,23 @@ execStmt (MatchStmt scrutinee cases) = do
   where
     runCase _ _ [] = interpretBug "no match case applied after type check"
     runCase tag payload (MatchCase pat body : rest) =
-      case pat of
-        PWildcard -> execStmt body
-        PTag t binder
-          | t /= tag -> runCase tag payload rest
-          | Just x <- binder -> withLocal x payload (execStmt body)
-          | otherwise -> execStmt body
+      let runBody = withBlockScope (execStmt body)
+       in case pat of
+            PWildcard -> runBody
+            PTag t binder
+              | t /= tag -> runCase tag payload rest
+              | Just x <- binder -> withLocal x payload runBody
+              | otherwise -> runBody
+
+-- | Run a block (an @if@ branch, a @while@ body or a @match@ case): the locals
+-- declared inside it are dropped afterwards, as in the type checker.
+-- Assignments to names that already existed survive.
+withBlockScope :: EvalM a -> EvalM a
+withBlockScope action = do
+  outer <- gets rtLocals
+  r <- action
+  modify $ \rt -> rt {rtLocals = rtLocals rt `M.intersection` outer}
+  return r
 
 -- | Bind @n@ as an immutable local while running @action@, then give @n@ back the
 -- value it had before. Only @n@ is restored, so assignments to other names survive.
@@ -250,6 +266,21 @@ insertOrReplace k v ((k0, v0) : rest)
 -- ---------------------------------------------------------------------------
 -- Internal helpers
 -- ---------------------------------------------------------------------------
+
+-- | Equality of two evaluated values of the same comparable type.
+-- The derived 'Eq' of 'Expr' is not value equality: it also compares the type
+-- annotations and the order of record fields, and a record assigned one field at
+-- a time differs in both from a record literal.
+valuesEqual :: TypedExpr -> TypedExpr -> Bool
+valuesEqual (CInt _ a) (CInt _ b)     = a == b
+valuesEqual (CBool _ a) (CBool _ b)   = a == b
+valuesEqual (Unit _) (Unit _)         = True
+valuesEqual (Record _ a) (Record _ b) =
+  length a == length b && and (zipWith sameField (sortOn fst a) (sortOn fst b))
+  where
+    sameField (n1, v1) (n2, v2) = n1 == n2 && valuesEqual v1 v2
+valuesEqual _ _                       =
+  interpretBug "== on values of different shapes after type check"
 
 evalInt :: TypedExpr -> EvalM Int
 evalInt e = do

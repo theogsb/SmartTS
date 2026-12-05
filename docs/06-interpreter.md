@@ -121,14 +121,31 @@ execSequence (s:ss) = do
 
 A `while` loop does the same inside its iteration loop.
 
+### Block scope
+
+An `if` branch, a `while` body and a `match` case are blocks, and each one runs inside `withBlockScope`.
+When the block ends, the locals declared inside it are dropped, while assignments to variables that already existed are kept.
+A local may shadow a parameter, so this is what makes the parameter visible again after the block, as the type checker assumes.
+Each iteration of a `while` is a new block, so the condition never sees a local declared in the body.
+A bare `{ ... }` statement is only a sequence: neither the type checker nor the interpreter opens a scope for it.
+
+---
+
+## Equality
+
+`==` and `!=` compare values, with the function `valuesEqual`.
+Records are equal when they have the same field names with equal values, at any depth.
+The order of the fields in memory does not matter, and neither does the type annotation of the node.
+This is needed because a record assigned one field at a time, as in `storage.p.y = 2; storage.p.x = 1;`, keeps the fields in the order they were written and has an incomplete annotation.
+The derived `Eq` of `Expr` compares both, so it must not be used to compare SmartTS values.
+
 ---
 
 ## Variants
 
 A variant value is the node itself: `evalExpr (VariantCons ty tag e)` evaluates
-the payload and returns `VariantCons ty tag v`. Its annotation `ty` is the whole
-variant type, set by the type checker, so `==` can compare two variant values
-directly.
+the payload and returns `VariantCons ty tag v`. Its annotation `ty` is set by
+the type checker; the evaluator never reads it.
 
 `match` evaluates the scrutinee and walks the cases from top to bottom. The
 first case whose tag is the value's tag (or `_`) runs. The type checker already
@@ -193,7 +210,9 @@ interpreter handles it inside `evalExpr`:
    that inner `Runtime` using `runStateT`.
 4. After the callee returns, copy its final `rtStorage` back into the outer
    `Runtime` via `modify`. The callee's local bindings are discarded.
-5. Return the callee's return value (`interpretBug` if it did not return).
+5. Return the callee's return value.
+   A `unit` method that reaches its end returns `()`.
+   The type checker guarantees that any other method returns, so a missing value there is an `interpretBug`.
 
 This mechanism allows private helpers to both compute values and mutate
 storage, with all mutations visible to the caller.
@@ -241,6 +260,9 @@ originateWithJsonArgs
 1. Finds the `@originate` method.
 2. Decodes JSON args by parameter name and type.
 3. Runs the method body with an empty `rtStorage`.
+   The type checker guarantees that the body writes the whole storage, and each
+   part before reading it (see [05-type-checker.md](05-type-checker.md#storage-initialization)),
+   so reading an unwritten storage is an `interpretBug`.
 4. Requires that `rtStorage` is `Just s` after execution (the originate method
    must write storage).
 5. Generates a new address from the source hash and the current repo size.
