@@ -16,6 +16,7 @@ SmartTS has these types:
 | `bool` | Boolean | `true`, `false` |
 | `unit` | No value; used as a return type for side-effect-only methods | `()` |
 | `{ f1: T1, f2: T2, … }` | Record — a named collection of fields | `{ count: 1, enabled: true }` |
+| `list<T>` | List of values of one type | `[1, 2, 3]`, `[]` |
 | `variant { A(T) \| B }` | Variant — exactly one of several tagged alternatives | `#A(1)`, `#B` |
 
 Records can be nested: `{ pos: { x: int, y: int }, active: bool }` is a
@@ -100,6 +101,19 @@ init(n: int): unit {
 }
 ```
 
+A method with any other return type must reach a `return` on every path:
+
+```typescript
+@private
+sign(n: int): int {
+  if (n < 0) { return 0 - 1; }
+  return 1;          // without this line the contract is rejected
+}
+```
+
+An `if` counts only when both branches return, a `match` only when every case returns, and a `while` never counts.
+A `unit` method may omit the final `return ();`.
+
 ---
 
 ## Locals
@@ -182,7 +196,7 @@ while (i < 10) {
 return storage.count;
 ```
 
-Methods with return type `unit` return `()`:
+Methods with return type `unit` return `()`, explicitly or by reaching their end:
 
 ```typescript
 return ();
@@ -286,6 +300,7 @@ storage.pos.x         // nested field of storage
 
 The inferred type follows source order: `{ a: int, b: bool }` and
 `{ b: bool, a: int }` are **different** types.
+A record literal may not repeat a field name.
 
 ### List literals and comprehensions
 
@@ -340,8 +355,29 @@ And you can **write** a field:
 storage.count = storage.count + by;
 ```
 
-The `@originate` method starts with an uninitialised storage, so it is
-expected to write every field before returning.
+### Initialising the storage
+
+The `@originate` method starts with an uninitialised storage.
+The type checker requires that it writes the whole storage, at every depth, before it ends, and that it writes each part before reading it.
+
+```typescript
+@originate
+init(start: int): unit {
+  storage.pos.x = start;
+  storage.pos.y = storage.pos.x;   // allowed: x is already written
+  return ();
+}
+```
+
+The check does not evaluate conditions, so it only counts a write that certainly happens:
+
+- an `if` counts it when both branches write it;
+- a `match` counts it when every case writes it;
+- a write inside a `while` body or inside a comprehension does not count, because it may never run;
+- a write made by a `@private` method counts, except for what a recursive call writes.
+
+When in doubt, write the field before the loop or the conditional, for example `storage.total = 0;`.
+The `@private` methods that `@originate` calls are checked in the same way, and entrypoints are not restricted.
 
 ---
 

@@ -69,7 +69,7 @@ The entry point is:
 typeCheckContract :: ParsedContract -> Either String TypedContract
 ```
 
-It runs three checks in order:
+It runs these checks in order:
 
 1. **Duplicate storage fields** — no two fields in `storage: { … }` may share
    a name.
@@ -77,6 +77,10 @@ It runs three checks in order:
    share a name.
 3. **Method bodies** — every method is checked independently with
    `checkMethod`.
+4. **Return on every path**: a method whose return type is not `unit` must
+   reach a `return`; see [Return on every path](#return-on-every-path).
+5. **Storage initialization**: the `@originate` method must write the whole
+   storage; see [Storage initialization](#storage-initialization).
 
 ### Tracking names with `TcEnv`
 
@@ -128,7 +132,7 @@ later ones in the same sequence.
 
 ### Statement sequences
 
-`checkStmt` for `SequenceStmt` uses `foldM`, threading the environment from
+`checkStmt` for `SequenceStmt` uses `mapM` in `TcM`, whose state carries the environment from
 left to right:
 
 ```
@@ -166,11 +170,12 @@ When an `if` branch, a `while` body or a `match` case ends, the parameter is vis
 The core function is:
 
 ```haskell
-inferExpr :: Expr -> TcM Type
+inferExpr :: Expr () -> TcM (Expr Type)
 ```
 
-It reads the environment with `gets` but never modifies it — only `checkStmt`
-extends the bindings map.
+It returns the same expression with every node annotated with its type.
+It reads the environment with `gets`.
+Only `checkStmt` extends the bindings map for the statements that follow; a list comprehension adds the names of its generators inside `withSavedEnv`, so they disappear when it ends.
 
 Summary of the rules:
 
@@ -182,7 +187,7 @@ Summary of the rules:
 | `storage` | the contract's storage record type |
 | `x` (variable) | the type bound to `x` in the environment |
 | `e.f` | the type of field `f` in the record type of `e` |
-| `{ k1: e1, … }` | `{ k1: T1, … }` where each `Ti` is inferred from `ei` |
+| `{ k1: e1, … }` | `{ k1: T1, … }` where each `Ti` is inferred from `ei`; no field name may repeat |
 | `f(e1, …, en)` | the `returnType` of the signature for `f` (arity and argument types must match) |
 | `!e` | `bool` (requires `e : bool`) |
 | `e1 && e2`, `e1 \|\| e2` | `bool` (requires both operands `bool`) |
@@ -334,13 +339,68 @@ the left-hand side is writable:
 
 ---
 
+## Return on every path
+
+A method whose return type is not `unit` must reach a `return` however it runs.
+Otherwise the caller would receive no value.
+The function `alwaysReturns` answers whether control never goes past a statement:
+
+| Statement | Never goes past it when |
+|-----------|-------------------------|
+| `return e` | always |
+| a sequence | one of its statements never goes past |
+| `if` with `else` | both branches do |
+| `match` | every case that can run does (the cases after a `_` cannot) |
+| `if` without `else`, `while`, declarations, assignments | never |
+
+Conditions are not evaluated, so even `while (true) { return 1; }` needs a `return` after it.
+The message is ``Method `f` can finish without a `return`, but its return type is int.``
+A `unit` method may reach its end, and then returns `()`.
+
+---
+
+## Storage initialization
+
+`checkStorageInit`, in `lib/SmartTS/StorageInit.hs`, runs after all the methods are typed.
+Without it, a contract could persist an incomplete storage, which no later command can load, or read a field that does not exist yet.
+
+Only the `@originate` method and the `@private` methods it calls are analyzed, because entrypoints always start from a complete storage.
+The analysis follows the code in evaluation order and keeps what has certainly been written:
+
+```haskell
+data Init
+  = Whole
+  | Fields (Map Name Init)  -- a record that is only written in these fields
+```
+
+- `storage.a.b = e` marks the path `a.b`; a record whose fields are all written becomes `Whole`.
+- Reading `storage`, or a path of it, requires that part to be `Whole`.
+- After an `if` or a `match`, only what every branch wrote remains (`meet`).
+  The cases after a `_` never run and are ignored.
+- The body of a `while` is checked, but its writes are dropped, because it may not run.
+  The same applies to a comprehension, except for the source of its first generator.
+- A call to a `@private` method continues the analysis inside it, and keeps what every way out of it wrote.
+  A recursive call is not followed.
+- Every `return` of the `@originate` method, and its end, must have the whole storage written.
+
+The messages are:
+
+```
+`@originate` method `init` can finish without initializing `storage.pos.y`.
+`storage.a` is read before it is initialized, in `@originate` method `init` (through `peek`).
+```
+
+The check is conservative.
+When it cannot tell that a write happens, it rejects the contract, even in cases that would run fine, such as two complementary `if` statements.
+
+---
+
 ## What the Type Checker Does Not Verify
 
-- **Termination** — a method may fall off the end without a `return`. That is
-  not checked; it will produce a `Nothing` return value at runtime.
-- **Division by zero** — still a runtime error.
-- **Exactly one `@originate`** — the parser and interpreter enforce this; the
-  type checker checks each method independently without cross-method analysis.
+- **Termination**: a `while` loop may never end.
+- **Division by zero**: still a runtime error.
+- **Exactly one `@originate`**: the interpreter enforces this when a contract is
+  originated.
 - **Polymorphism, type inference** — the language is fully annotated by
   design; the checker infers expression types but all declarations carry
   explicit annotations.

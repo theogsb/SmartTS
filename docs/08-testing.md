@@ -26,6 +26,10 @@ The suite is grouped into these top-level test groups:
 | `Type checker: list comprehension` | Generators, guards, scope of the generator names and the type of the result |
 | `Interpreter` | End-to-end runs of `samples/*.smartts` and the JSON codec for variants |
 | `Interpreter: block scope` | End-to-end runs where locals of `if`, `while` and `match` blocks end with the block and a shadowed parameter comes back |
+| `Interpreter: record equality` | `==` and `!=` on records assigned one field at a time |
+| `Type checker: storage initialization` | The `@originate` method writes the whole storage, and each part before reading it |
+| `Return on every path` | Methods that must reach a `return`, and `unit` methods that reach their end |
+| `Type checker: record literals` | Repeated field names are rejected |
 | `Interpreter: lists` | `withLocal`, list literals, comprehensions and the JSON codec for lists, on hand-built typed trees |
 
 The end-to-end tests parse, type-check and run a sample.
