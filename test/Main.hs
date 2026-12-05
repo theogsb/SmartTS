@@ -48,6 +48,7 @@ tests =
     , interpreterTests
     , blockScopeTests
     , recordEqualityTests
+    , storageInitTests
     , listInterpreterTests
     ]
 
@@ -478,7 +479,7 @@ typeCheckTests =
     "Type checker"
     [ testCase "Minimal well-typed contract" $
         typeCheckSuccess
-          "contract C { storage: { x: int }; @originate init(): int { return 0; } }"
+          "contract C { storage: { x: int }; @originate init(): int { storage.x = 0; return 0; } }"
     , testCase "Return type mismatch" $
         typeCheckFailure
           "contract C { storage: { x: int }; @originate init(): int { return true; } }"
@@ -784,7 +785,7 @@ variantAndListValueTests = testGroup "Type checker: variant and list values"
             withMethod "" "unit" "val r: { a: int, a: bool } = { a: 1, a: true }; return ();"
       , testCase "A well-formed nested type is accepted" $
           typeCheckSuccess $
-            "contract C { storage: { xs: list<{ v: variant { A | B } }> }; @originate init(): unit { return (); } }"
+            "contract C { storage: { xs: list<{ v: variant { A | B } }> }; @originate init(): unit { storage.xs = []; return (); } }"
       ]
   ]
 
@@ -927,7 +928,7 @@ comprehensionTypeTests = testGroup "Type checker: list comprehension"
             withMethod "q: list<int>" "unit" "val r: list<list<int>> = [[y for y in q] for x in q]; return ();"
       , testCase "The source may be a literal, a storage field or a call" $
           typeCheckSuccess $
-            "contract C { storage: { xs: list<int> }; @originate init(): unit { return (); } "
+            "contract C { storage: { xs: list<int> }; @originate init(): unit { storage.xs = []; return (); } "
               ++ "@private pick(): list<int> { return [1, 2]; } "
               ++ "@entrypoint f(): unit { val a: list<int> = [x for x in [1, 2, 3]]; "
               ++ "val b: list<int> = [x for x in storage.xs]; val c: list<int> = [x for x in pick()]; return (); } }"
@@ -1340,6 +1341,123 @@ recordEqualityTests = testGroup "Interpreter: record equality"
   where
     equalityCase name expected body =
       testCase name $ runOriginateEquality body @?= Right (Just (CBool TBool expected))
+
+-- A contract whose @originate has the given parameters and body, followed by other methods.
+withOriginate :: String -> String -> String -> String
+withOriginate params body methods =
+  "contract C { storage: { a: int, pos: { x: int, y: int } }; "
+    ++ "@originate init(" ++ params ++ "): unit { " ++ body ++ " } "
+    ++ methods ++ " }"
+
+-- The @originate method must write the whole storage, and each part before reading it.
+storageInitTests :: TestTree
+storageInitTests = testGroup "Type checker: storage initialization"
+  [ testGroup "Accepted"
+      [ accepts "every field at every depth, one at a time" "" (writeA ++ writePos) ""
+      , accepts "the whole storage at once" "" "storage = { a: 1, pos: { x: 1, y: 2 } };" ""
+      , accepts "a whole nested record" "" (writeA ++ "storage.pos = { x: 1, y: 2 };") ""
+      , accepts "a part may be read after it is written" ""
+          ( writeA ++ "storage.pos.x = storage.a; storage.pos.y = storage.pos.x; "
+              ++ "val s: { a: int, pos: { x: int, y: int } } = storage;"
+          )
+          ""
+      , accepts "a record written field by field may be read whole" ""
+          (writePos ++ "val q: { x: int, y: int } = storage.pos; " ++ writeA)
+          ""
+      , accepts "both branches of an if write it" "on: bool"
+          ("if (on) { storage.a = 1; } else { storage.a = 2; } " ++ writePos)
+          ""
+      , accepts "a branch may return once everything is written" "on: bool"
+          ("if (on) { " ++ writeA ++ writePos ++ "return (); } " ++ writeA ++ writePos)
+          ""
+      , accepts "every case of a match writes it" "v: variant { L | R }"
+          ("match (v) { L => { storage.a = 1; } R => { storage.a = 2; } } " ++ writePos)
+          ""
+      , accepts "cases after the wildcard never run" "v: variant { L | R }"
+          ("match (v) { _ => { storage.a = 1; } L => { } } " ++ writePos)
+          ""
+      , accepts "writes made by a private method count" "" "val u: unit = fill();"
+          ("@private fill(): unit { " ++ writeA ++ writePos ++ "return (); }")
+      , accepts "an expression is checked in evaluation order" ""
+          ("val r: { u: unit, n: int } = { u: setA(), n: storage.a }; " ++ writePos)
+          "@private setA(): unit { storage.a = 1; return (); }"
+      , accepts "a recursive private method may read what was written before the call" ""
+          (writeA ++ "val u: unit = walk(3); " ++ writePos)
+          "@private walk(n: int): unit { if (n > storage.a) { val u: unit = walk(n - 1); } return (); }"
+      , accepts "methods the originate does not call are not restricted" "" (writeA ++ writePos)
+          "@private peek(): int { return storage.a; } @entrypoint f(): int { return storage.pos.x; }"
+      , testCase "an empty storage is assigned as a whole" $
+          typeCheckSuccess "contract C { storage: {}; @originate init(): unit { storage = {}; return (); } }"
+      ]
+  , testGroup "Rejected: not everything is written"
+      [ rejects "a field never written" (unset "`storage.pos`") "" writeA ""
+      , rejects "a nested field never written" (unset "`storage.pos.y`") ""
+          (writeA ++ "storage.pos.x = 1;")
+          ""
+      , rejects "every missing part is listed" (unset "`storage.a`, `storage.pos`") "" "" ""
+      , rejects "an if without else" (unset "`storage.a`") "on: bool"
+          ("if (on) { storage.a = 1; } " ++ writePos)
+          ""
+      , rejects "an early return" (unset "`storage.a`, `storage.pos`") "on: bool"
+          ("if (on) { return (); } " ++ writeA ++ writePos)
+          ""
+      , rejects "one match case does not write it" (unset "`storage.a`") "v: variant { L | R }"
+          ("match (v) { L => { storage.a = 1; } R => { } } " ++ writePos)
+          ""
+      , rejects "a private method that may return early" (unset "`storage.pos`") "on: bool"
+          "val u: unit = fill(on);"
+          ("@private fill(on: bool): unit { " ++ writeA ++ "if (on) { return (); } " ++ writePos ++ "return (); }")
+      , rejects "writes inside a while do not count (it may not run)" (unset "`storage.a`") ""
+          ("var i: int = 0; while (i < 1) { storage.a = 1; i = i + 1; } " ++ writePos)
+          ""
+      , rejects "writes inside a comprehension do not count (limitation)" (unset "`storage.a`") ""
+          ("val l: list<unit> = [setA() for x in [1]]; " ++ writePos)
+          "@private setA(): unit { storage.a = 1; return (); }"
+      , rejects "two complementary ifs are not combined (limitation)" (unset "`storage.a`") "on: bool"
+          ("if (on) { storage.a = 1; } if (!on) { storage.a = 2; } " ++ writePos)
+          ""
+      , rejects "a write at the bottom of a recursion is not seen (limitation)" (unset "`storage.a`") ""
+          (writePos ++ "val u: unit = walk(3);")
+          ( "@private walk(n: int): unit { if (n > 0) { val u: unit = walk(n - 1); return (); } "
+              ++ "storage.a = 1; return (); }"
+          )
+      , testCase "an empty storage still has to be assigned" $
+          typeCheckFailureWith (unset "`storage`")
+            "contract C { storage: {}; @originate init(): unit { return (); } }"
+      ]
+  , testGroup "Rejected: read before it is written"
+      [ rejects "a field" (early "`storage.a`") "" ("storage.pos.x = storage.a; " ++ writeA) ""
+      , rejects "the right side of an assignment" (early "`storage.a`") ""
+          "storage.a = storage.a + 1;"
+          ""
+      , rejects "a record written only in part" (early "`storage.pos`") ""
+          "storage.pos.x = 1; val q: { x: int, y: int } = storage.pos;"
+          ""
+      , rejects "the whole storage" (early "`storage`") ""
+          (writeA ++ "val s: { a: int, pos: { x: int, y: int } } = storage;")
+          ""
+      , rejects "an if condition" (early "`storage.a`") "" "if (storage.a > 0) { }" ""
+      , rejects "a while condition" (early "`storage.a`") "" "while (storage.a > 0) { }" ""
+      , rejects "the body of a comprehension" (early "`storage.a`") ""
+          "val l: list<int> = [storage.a for x in [1]];"
+          ""
+      , rejects "an argument of a call" (early "`storage.a`") "" "val n: int = same(storage.a);"
+          "@private same(n: int): int { return n; }"
+      , rejects "inside a private method, which is named"
+          "`storage.a` is read before it is initialized, in `@originate` method `init` (through `peek`)."
+          "" "val n: int = peek();"
+          "@private peek(): int { return storage.a; }"
+      ]
+  ]
+  where
+    writeA = "storage.a = 1; "
+    writePos = "storage.pos.x = 1; storage.pos.y = 2; "
+    unset paths = "`@originate` method `init` can finish without initializing " ++ paths ++ "."
+    early path = path ++ " is read before it is initialized, in `@originate` method `init`."
+    accepts name params body methods =
+      testCase name $ typeCheckSuccess $ withOriginate params (body ++ " return ();") methods
+    rejects name message params body methods =
+      testCase name $ typeCheckFailureWith message $ withOriginate params (body ++ " return ();") methods
 
 -- Wraps one entrypoint into a contract, so type-check tests only show what matters.
 withMethod :: String -> String -> String -> String

@@ -122,9 +122,15 @@ data Stmt a
 data MatchCase a = MatchCase Pattern (Stmt a)     
   deriving (Eq, Show)
 data Pattern
-  = PTag Name (Maybe Name)    
-  | PWildcard                 
+  = PTag Name (Maybe Name)
+  | PWildcard
   deriving (Eq, Show)
+
+-- | The cases of a @match@ that can run: those after a wildcard never do.
+reachableCases :: [MatchCase a] -> [MatchCase a]
+reachableCases cases =
+  let (before, rest) = break (\(MatchCase p _) -> p == PWildcard) cases
+   in before ++ take 1 rest
 
 -- | Type aliases for the two phases of the compilation pipeline.
 type ParsedExpr     = Expr ()

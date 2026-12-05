@@ -20,7 +20,7 @@ evalExpr e@(Unit _)    = return e
 evalExpr (StorageExpr _) = do
   rt <- get
   case rtStorage rt of
-    Nothing -> return (Unit TUnit)
+    Nothing -> interpretBug "storage was read before its first write after type check"
     Just s  -> return s
 evalExpr (Var _ n) = do
   rt <- get

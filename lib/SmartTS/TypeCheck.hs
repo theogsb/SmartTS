@@ -7,6 +7,7 @@ import Control.Monad.State
 import Data.List (intercalate, nub)
 import qualified Data.Map.Strict as M
 import SmartTS.IR.AST
+import SmartTS.StorageInit (checkStorageInit)
 
 data Signature = Signature
   { formalArgs :: [Type]
@@ -51,11 +52,13 @@ typeCheckContract c = do
   mapM_ (checkDuplicateParams . methodArgs) (contractMethods c)
   mapM_ checkSignatureWellFormed (contractMethods c)
   typedMethods <- mapM (checkMethod c) (contractMethods c)
-  return $ Contract
-    { contractName    = contractName c
-    , contractStorage = contractStorage c
-    , contractMethods = typedMethods
-    }
+  let typed = Contract
+        { contractName    = contractName c
+        , contractStorage = contractStorage c
+        , contractMethods = typedMethods
+        }
+  checkStorageInit typed
+  return typed
 
 checkDuplicateStorage :: Storage -> Either String ()
 checkDuplicateStorage fields =
