@@ -52,6 +52,7 @@ typeCheckContract c = do
   mapM_ (checkDuplicateParams . methodArgs) (contractMethods c)
   mapM_ checkSignatureWellFormed (contractMethods c)
   typedMethods <- mapM (checkMethod c) (contractMethods c)
+  mapM_ checkReturns (contractMethods c)
   let typed = Contract
         { contractName    = contractName c
         , contractStorage = contractStorage c
@@ -81,6 +82,31 @@ checkSignatureWellFormed m = do
     (\(FormalParameter n t) -> expectWellFormed ("Parameter `" ++ n ++ "`") t)
     (methodArgs m)
   expectWellFormed ("Return type of method `" ++ methodName m ++ "`") (methodReturnType m)
+
+-- | A method whose return type is not @unit@ must reach a @return@ on every path.
+-- A @unit@ method may reach its end, and then returns @()@.
+checkReturns :: MethodDecl a -> Either String ()
+checkReturns m =
+  unless (methodReturnType m == TUnit || alwaysReturns (methodBody m)) $
+    Left $
+      "Method `" ++ methodName m ++ "` can finish without a `return`, but its return type is "
+        ++ prettyType (methodReturnType m)
+        ++ "."
+
+-- | Whether control never goes past the statement. Conditions are not evaluated,
+-- so a @while@ may always be skipped.
+alwaysReturns :: Stmt a -> Bool
+alwaysReturns (ReturnStmt _) = True
+alwaysReturns (SequenceStmt stmts) = any alwaysReturns stmts
+alwaysReturns (IfStmt _ thenS (Just elseS)) = alwaysReturns thenS && alwaysReturns elseS
+-- The type checker already requires a match to cover every tag.
+alwaysReturns (MatchStmt _ cases) =
+  all (\(MatchCase _ body) -> alwaysReturns body) (reachableCases cases)
+alwaysReturns (IfStmt _ _ Nothing) = False
+alwaysReturns (WhileStmt _ _) = False
+alwaysReturns (VarDeclStmt _ _ _) = False
+alwaysReturns (ValDeclStmt _ _ _) = False
+alwaysReturns (AssignmentStmt _ _) = False
 
 buildSigMap :: Contract a -> M.Map Name Signature
 buildSigMap c =
@@ -286,6 +312,9 @@ inferExpr (Lte () a b)  = inferIntCmp  (Lte TBool) a b
 inferExpr (Gt () a b)   = inferIntCmp  (Gt TBool)  a b
 inferExpr (Gte () a b)  = inferIntCmp  (Gte TBool) a b
 inferExpr (Record () pairs) = do
+  case duplicates (map fst pairs) of
+    d : _ -> tcError $ "Duplicate field `" ++ d ++ "` in record literal."
+    [] -> return ()
   tpairs <- mapM (\(k, e) -> (,) k <$> inferExpr e) pairs
   let fields = [(k, exprAnn te) | (k, te) <- tpairs]
   return (Record (TRecord fields) tpairs)

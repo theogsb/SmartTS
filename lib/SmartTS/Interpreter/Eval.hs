@@ -79,8 +79,12 @@ evalExpr (Call _ name args) = do
   -- Propagate storage mutations from the called method back to the caller.
   modify $ \r -> r {rtStorage = rtStorage innerRt'}
   case mRet of
-    Nothing -> interpretBug ("method `" ++ name ++ "` did not return a value after type check")
     Just v  -> return v
+    -- Only a unit method may reach its end without a `return`.
+    Nothing
+      | methodReturnType m == TUnit -> return (Unit TUnit)
+      | otherwise ->
+          interpretBug ("method `" ++ name ++ "` did not return a value after type check")
     
 -- Lists
 evalExpr (ListLit ty es) = ListLit ty <$> mapM evalExpr es

@@ -49,6 +49,8 @@ tests =
     , blockScopeTests
     , recordEqualityTests
     , storageInitTests
+    , returnPathTests
+    , recordLiteralTests
     , listInterpreterTests
     ]
 
@@ -1458,6 +1460,70 @@ storageInitTests = testGroup "Type checker: storage initialization"
       testCase name $ typeCheckSuccess $ withOriginate params (body ++ " return ();") methods
     rejects name message params body methods =
       testCase name $ typeCheckFailureWith message $ withOriginate params (body ++ " return ();") methods
+
+-- A method whose return type is not unit must reach a `return` on every path.
+returnPathTests :: TestTree
+returnPathTests = testGroup "Return on every path"
+  [ testGroup "Accepted"
+      [ accepts "a return at the end" "int" "return 1;"
+      , accepts "a return in both branches of an if" "int"
+          "if (x > 0) { return 1; } else { return 2; }"
+      , accepts "a return in every case of a match" "int"
+          "match (v) { L => { return 1; } R => { return 2; } }"
+      , accepts "cases after the wildcard never run" "int"
+          "match (v) { _ => { return 1; } L => { } }"
+      , accepts "a return inside a nested block" "int" "{ val y: int = 1; return y; }"
+      , accepts "a return after a loop" "int" "while (x > 0) { return 1; } return 0;"
+      , accepts "a unit method needs no return" "unit" "val y: int = 1;"
+      , accepts "a unit method with an empty body" "unit" ""
+      ]
+  , testGroup "Rejected"
+      [ rejects "an empty body" ""
+      , rejects "an if without else" "if (x > 0) { return 1; }"
+      , rejects "an else branch without return" "if (x > 0) { return 1; } else { }"
+      , rejects "one match case without return" "match (v) { L => { return 1; } R => { } }"
+      , rejects "a return only inside a while, even while (true)" "while (true) { return 1; }"
+      , testCase "a private method is checked too" $
+          typeCheckFailureWith (noReturn "g")
+            "contract C { storage: { a: int }; @private g(): int { if (false) { return 1; } } }"
+      , testCase "the originate method is checked too" $
+          typeCheckFailureWith (noReturn "init")
+            "contract C { storage: { a: int }; @originate init(): int { storage.a = 0; } }"
+      ]
+  , testCase "a unit private method that reaches its end returns () and keeps its writes" $
+      fmap (exprToJson . snd)
+        ( runContract
+            ( "contract U { storage: { a: int, u: unit }; "
+                ++ "@originate init(): unit { storage.a = 0; storage.u = touch(); } "
+                ++ "@private touch(): unit { storage.a = 5; } }"
+            )
+            (object [])
+            []
+        )
+        @?= Right (object ["a" .= (5 :: Int), "u" .= Null])
+  ]
+  where
+    noReturn name =
+      "Method `" ++ name ++ "` can finish without a `return`, but its return type is int."
+    method ret body =
+      "contract C { storage: { a: int }; "
+        ++ "@entrypoint f(x: int, v: variant { L | R }): " ++ ret ++ " { " ++ body ++ " } }"
+    accepts name ret body = testCase name $ typeCheckSuccess $ method ret body
+    rejects name body = testCase name $ typeCheckFailureWith (noReturn "f") $ method "int" body
+
+recordLiteralTests :: TestTree
+recordLiteralTests = testGroup "Type checker: record literals"
+  [ rejects "a repeated field" "val r: bool = { x: 1, x: 2 } == { x: 1, x: 2 };"
+  , rejects "a repeated field with another type" "val n: int = { x: 1, x: true }.x;"
+  , rejects "a repeated field deep inside" "val n: int = { a: { x: 1, x: 2 } }.a.x;"
+  , testCase "the same name at different depths is accepted" $
+      typeCheckSuccess $ withMethod "" "unit" "val n: int = { x: { x: 1 } }.x.x; return ();"
+  ]
+  where
+    rejects name body =
+      testCase name $
+        typeCheckFailureWith "Duplicate field `x` in record literal." $
+          withMethod "" "unit" (body ++ " return ();")
 
 -- Wraps one entrypoint into a contract, so type-check tests only show what matters.
 withMethod :: String -> String -> String -> String
