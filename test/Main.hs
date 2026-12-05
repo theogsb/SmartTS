@@ -47,6 +47,7 @@ tests =
     , comprehensionTypeTests
     , interpreterTests
     , blockScopeTests
+    , recordEqualityTests
     , listInterpreterTests
     ]
 
@@ -1282,6 +1283,63 @@ blockScopeTests = testGroup "Interpreter: block scope"
         )
         @?= Right (object ["out" .= (131 :: Int)])
   ]
+
+-- Writes the whole storage one field at a time, some records in reverse order,
+-- then runs `body` and returns what it left in storage.out.
+-- The storage is read straight from memory, before any trip through JSON.
+runOriginateEquality :: String -> Either String (Maybe TypedExpr)
+runOriginateEquality body = do
+  (_, storage) <- runContract src (object []) []
+  case storage of
+    Record _ fields -> Right (lookup "out" fields)
+    _ -> Left "storage is not a record"
+  where
+    src =
+      "contract E { storage: { p: { x: int, y: int }, q: { x: int, y: int }, "
+        ++ "deep: { inner: { a: int, b: bool }, k: int }, out: bool }; "
+        ++ "@originate init(): unit { "
+        ++ "storage.p.y = 2; storage.p.x = 1; storage.q.x = 1; storage.q.y = 2; "
+        ++ "storage.deep.k = 3; storage.deep.inner.b = true; storage.deep.inner.a = 1; "
+        ++ "storage.out = false; "
+        ++ body
+        ++ " return (); } }"
+
+-- Records assigned one field at a time compare by their values, whatever the order of the writes.
+recordEqualityTests :: TestTree
+recordEqualityTests = testGroup "Interpreter: record equality"
+  [ equalityCase "a record written in the declared order equals a literal" True
+      "storage.out = storage.q == { x: 1, y: 2 };"
+
+  , equalityCase "a record written in reverse order equals a literal" True
+      "storage.out = storage.p == { x: 1, y: 2 };"
+
+  , equalityCase "the literal may be on the left" True
+      "storage.out = { x: 1, y: 2 } == storage.p;"
+
+  , equalityCase "a nested record built field by field equals a literal" True
+      "storage.out = storage.deep == { inner: { a: 1, b: true }, k: 3 };"
+
+  , equalityCase "two records built in different orders are equal" True
+      "storage.out = storage.p == storage.q;"
+
+  , equalityCase "an updated local var equals a record built in storage" True
+      "var r: { x: int, y: int } = { x: 0, y: 0 }; r.y = 2; r.x = 1; storage.out = r == storage.p;"
+
+  , equalityCase "!= is false for equal records" False
+      "storage.out = storage.p != { x: 1, y: 2 };"
+
+  , equalityCase "a different value makes == false" False
+      "storage.out = storage.p == { x: 1, y: 9 };"
+
+  , equalityCase "a different value makes != true" True
+      "storage.out = storage.p != { x: 1, y: 9 };"
+
+  , equalityCase "a different value deep inside is found" False
+      "storage.out = storage.deep == { inner: { a: 1, b: false }, k: 3 };"
+  ]
+  where
+    equalityCase name expected body =
+      testCase name $ runOriginateEquality body @?= Right (Just (CBool TBool expected))
 
 -- Wraps one entrypoint into a contract, so type-check tests only show what matters.
 withMethod :: String -> String -> String -> String

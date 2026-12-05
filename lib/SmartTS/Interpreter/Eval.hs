@@ -4,6 +4,7 @@
 module SmartTS.Interpreter.Eval where
 
 import Control.Monad.State
+import Data.List (sortOn)
 import qualified Data.Map.Strict as M
 import SmartTS.IR.AST
 import SmartTS.Interpreter.Runtime
@@ -58,8 +59,8 @@ evalExpr (Mod _ a b) = do
   x <- evalInt a
   y <- evalInt b
   if y == 0 then lift (Left "Modulo by zero.") else return (CInt TInt (x `mod` y))
-evalExpr (Eq  _ a b) = CBool TBool <$> ((==) <$> evalExpr a <*> evalExpr b)
-evalExpr (Neq _ a b) = CBool TBool <$> ((/=) <$> evalExpr a <*> evalExpr b)
+evalExpr (Eq  _ a b) = CBool TBool <$> (valuesEqual <$> evalExpr a <*> evalExpr b)
+evalExpr (Neq _ a b) = CBool TBool . not <$> (valuesEqual <$> evalExpr a <*> evalExpr b)
 evalExpr (Lt  _ a b) = intCmp a b (<)
 evalExpr (Lte _ a b) = intCmp a b (<=)
 evalExpr (Gt  _ a b) = intCmp a b (>)
@@ -261,6 +262,21 @@ insertOrReplace k v ((k0, v0) : rest)
 -- ---------------------------------------------------------------------------
 -- Internal helpers
 -- ---------------------------------------------------------------------------
+
+-- | Equality of two evaluated values of the same comparable type.
+-- The derived 'Eq' of 'Expr' is not value equality: it also compares the type
+-- annotations and the order of record fields, and a record assigned one field at
+-- a time differs in both from a record literal.
+valuesEqual :: TypedExpr -> TypedExpr -> Bool
+valuesEqual (CInt _ a) (CInt _ b)     = a == b
+valuesEqual (CBool _ a) (CBool _ b)   = a == b
+valuesEqual (Unit _) (Unit _)         = True
+valuesEqual (Record _ a) (Record _ b) =
+  length a == length b && and (zipWith sameField (sortOn fst a) (sortOn fst b))
+  where
+    sameField (n1, v1) (n2, v2) = n1 == n2 && valuesEqual v1 v2
+valuesEqual _ _                       =
+  interpretBug "== on values of different shapes after type check"
 
 evalInt :: TypedExpr -> EvalM Int
 evalInt e = do
