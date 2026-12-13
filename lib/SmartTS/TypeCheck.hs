@@ -339,6 +339,23 @@ inferExpr (ListComp () body clauses) = withSavedEnv $ do
   tclauses <- mapM checkClause clauses
   tbody <- inferExpr body
   return (ListComp (TList (exprAnn tbody)) tbody tclauses)
+inferExpr (Cons () h t) = do
+  th <- inferExpr h
+  let listType = TList (exprAnn th)
+  tt <- checkExpr "right operand of ::" listType t
+  return (Cons listType th tt)
+inferExpr (Concat () a b) = do
+  (ta, _) <- inferList "left operand of ++" a
+  tb <- checkExpr "right operand of ++" (exprAnn ta) b
+  return (Concat (exprAnn ta) ta tb)
+
+-- | Infer an expression that must be a list; also return its element type.
+inferList :: String -> Expr () -> TcM (Expr Type, Type)
+inferList ctx e = do
+  te <- inferExpr e
+  case exprAnn te of
+    TList t -> return (te, t)
+    t -> tcError $ ctx ++ " must be a list, but it has type " ++ prettyType t ++ "."
 
 requireDistinctFields :: [(Name, Expr ())] -> TcM ()
 requireDistinctFields pairs =
@@ -387,6 +404,14 @@ checkExpr ctx expected (Record () pairs) = do
       tcError $
         ctx ++ " has wrong type: expected " ++ prettyType expected ++ ", found a record with fields "
           ++ intercalate ", " ["`" ++ n ++ "`" | (n, _) <- pairs] ++ "."
+checkExpr _ expected@(TList elemType) (Cons () h t) =
+  Cons expected
+    <$> checkExpr "left operand of ::" elemType h
+    <*> checkExpr "right operand of ::" expected t
+checkExpr _ expected@(TList _) (Concat () a b) =
+  Concat expected
+    <$> checkExpr "left operand of ++" expected a
+    <*> checkExpr "right operand of ++" expected b
 checkExpr ctx expected e = do
   te <- inferExpr e
   lift $ expectType ctx (exprAnn te) expected

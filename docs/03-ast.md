@@ -124,6 +124,11 @@ data Expr
   | Lte  Expr Expr         -- e1 <= e2
   | Gt   Expr Expr         -- e1 > e2
   | Gte  Expr Expr         -- e1 >= e2
+  | ListLit [Expr]         -- [e1, e2, …]
+  | ListComp Expr [CompClause]  -- [b for x in xs if g]
+  | VariantCons Name Expr  -- #Tag(e)
+  | Cons   Expr Expr       -- e :: es
+  | Concat Expr Expr       -- es1 ++ es2
 ```
 
 A few things to note:
@@ -134,6 +139,8 @@ A few things to note:
 - `Record` carries the fields in **source order**, which the type checker
   preserves. `{ a: 1, b: 2 }` and `{ b: 2, a: 1 }` produce different `Expr`
   values and different inferred types.
+- `Cons` and `Concat` are the list operators `::` and `++`.
+  They are separate nodes, not calls, because each has its own typing rule and, in Michelson, its own translation: `CONS` for `::`, and a loop for `++`, which has no instruction of its own.
 - `Call` carries the callee name and the actual argument list. Only `@private`
   methods appear here; `@entrypoint` and `@originate` methods are not callable
   as expressions. The result of a `Call` is the callee's return value; any

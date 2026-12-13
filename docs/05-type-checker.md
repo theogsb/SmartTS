@@ -199,6 +199,8 @@ Summary of the rules for inference:
 | `[]` | error: the element type is known only from a declared type |
 | `[e1, …, en]` | `list<T>` where `T` is the type of `e1`; every other `ei` is checked against `T` |
 | `[b for x in xs if g …]` | `list<B>` where `B` is the type of `b`; see [List comprehensions](#list-comprehensions) |
+| `h :: t` | `list<T>` where `T` is the type of `h`; `t` is checked against `list<T>` |
+| `a ++ b` | the type of `a`, which must be a list; `b` is checked against it |
 
 ### Type equality
 
@@ -247,6 +249,8 @@ This is a minimal form of bidirectional type checking: the checker checks when a
 | `[b for …]` | `list<T>` | the clauses are inferred as usual, and the body is checked against `T` |
 | `#Tag(e)` | a variant with `Tag(P)` | `e` is checked against `P`; the node is annotated with the whole variant |
 | `{ k1: e1, … }` | a record with the same field names, in the same order | each `ei` is checked against the type of its field; no field name may repeat |
+| `h :: t` | `list<T>` | `h` is checked against `T`, and `t` against `list<T>` |
+| `a ++ b` | `list<T>` | both `a` and `b` are checked against `list<T>` |
 
 Any other expression is inferred, and its type is compared with the declared one by `expectType`.
 One of these four forms against a type of another shape gets its own message, such as ``expected int, found the empty list `[]` `` or ``uses tag `Other`, which is not part of variant { Some(int) | None }``.
@@ -268,6 +272,7 @@ Without a declared type, `[]` and `#Tag` are errors, because neither says its wh
 ``Cannot infer the element type of `[]`; declare it with a type, as in `val xs: list<int> = [];`.``
 ``Cannot infer the variant type of `#Ok`; declare it with a type, as in `val v: variant { ... } = #Ok;`.``
 So `[] == []`, `#A == #B` and `match (#A) { … }` are rejected.
+The same goes for the operand that decides the type of `::` and `++` when no type is declared: `1 :: []` is accepted, and `[] ++ [1]` is not.
 Every node of the typed tree therefore carries its whole type, which code generation needs.
 A list literal without a declared type takes the type of its first element, and the other elements are checked against it, so `[[1], []]` is accepted on its own and `[[], [1]]` is not.
 

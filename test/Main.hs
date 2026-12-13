@@ -54,6 +54,7 @@ tests =
     , returnPathTests
     , recordLiteralTests
     , listInterpreterTests
+    , listOperatorTests
     ]
 
 -- Helper function to parse and assert success
@@ -61,6 +62,14 @@ parseSuccess :: String -> (ParsedContract -> Assertion) -> Assertion
 parseSuccess input assertion = case parseContractFromString input of
   Left err      -> assertFailure $ "Parse failed: " ++ show err
   Right contract -> assertion contract
+
+-- | Parse @return expr;@ in a method and hand the returned expression to the assertion.
+parsesReturn :: String -> (ParsedExpr -> Assertion) -> Assertion
+parsesReturn expr assertion =
+  parseSuccess ("contract T { storage: { x: int }; @entrypoint t(): unit { return " ++ expr ++ "; } }") $ \c ->
+    case c of
+      Contract _ _ [MethodDecl _ _ _ _ (SequenceStmt [ReturnStmt e])] -> assertion e
+      _ -> assertFailure ("unexpected contract: " ++ show c)
 
 -- Helper function to parse and assert failure
 parseFailure :: String -> Assertion
@@ -1146,6 +1155,39 @@ listTests = testGroup "List Parsing"
           Contract _ _ [MethodDecl _ _ _ _ (SequenceStmt [ReturnStmt (ListLit _ [ListLit _ [CInt _ 1, CInt _ 2], ListLit _ [CInt _ 3]])])] -> return ()
           _ -> assertFailure "Expected ListLit of two ListLits"
 
+  , testCase "Cons and concat: + binds tighter than ::" $
+      parsesReturn "1 + 2 :: xs" $ \e -> case e of
+        Cons _ (Add _ (CInt _ 1) (CInt _ 2)) (Var _ "xs") -> return ()
+        _ -> assertFailure ("unexpected tree: " ++ show e)
+
+  , testCase "Cons and concat: :: groups to the right" $
+      parsesReturn "a :: b :: c" $ \e -> case e of
+        Cons _ (Var _ "a") (Cons _ (Var _ "b") (Var _ "c")) -> return ()
+        _ -> assertFailure ("unexpected tree: " ++ show e)
+
+  , testCase "Cons and concat: ++ groups to the right" $
+      parsesReturn "a ++ b ++ c" $ \e -> case e of
+        Concat _ (Var _ "a") (Concat _ (Var _ "b") (Var _ "c")) -> return ()
+        _ -> assertFailure ("unexpected tree: " ++ show e)
+
+  , testCase "Cons and concat: :: and ++ share a level" $
+      parsesReturn "a :: b ++ c" $ \e -> case e of
+        Cons _ (Var _ "a") (Concat _ (Var _ "b") (Var _ "c")) -> return ()
+        _ -> assertFailure ("unexpected tree: " ++ show e)
+
+  , testCase "Cons and concat: ++ binds tighter than ==" $
+      parsesReturn "a ++ b == c" $ \e -> case e of
+        Eq _ (Concat _ (Var _ "a") (Var _ "b")) (Var _ "c") -> return ()
+        _ -> assertFailure ("unexpected tree: " ++ show e)
+
+  , testCase "Cons and concat: without spaces, ++ is concat and + is add" $
+      parsesReturn "a++b+c" $ \e -> case e of
+        Concat _ (Var _ "a") (Add _ (Var _ "b") (Var _ "c")) -> return ()
+        _ -> assertFailure ("unexpected tree: " ++ show e)
+
+  , testCase "Comparisons do not chain" $
+      parseFailure "contract T { storage: { x: int }; @entrypoint t(): bool { return 1 == 1 == true; } }"
+
   , testCase "List comprehension: guard before generator is rejected" $
       parseFailure "contract T { storage: { x: int }; @entrypoint t(): unit { return [x if x > 0 for x in xs]; } }"
 
@@ -1780,6 +1822,97 @@ listInterpreterTests = testGroup "Interpreter: lists"
               exprToJson storage @?= object ["xs" .= [1, 2, 3, 4 :: Int], "grid" .= [[1], [1, 2], [1, 2, 3], [1, 2, 3, 4 :: Int]]]
       ]
   ]
+
+-- | An @originate@ that writes @storage.r@ (of type @ty@) with @expr@.
+-- @mark(d)@ appends the digit @d@ to @storage.s@ and returns it, to observe evaluation order.
+listOperatorContract :: String -> String -> String
+listOperatorContract ty expr =
+  "contract L { storage: { r: " ++ ty ++ ", s: int }; "
+    ++ "@originate init(): unit { storage.s = 0; storage.r = " ++ expr ++ "; return (); } "
+    ++ "@private mark(d: int): int { storage.s = storage.s * 10 + d; return d; } }"
+
+-- | The storage, as JSON, after originating 'listOperatorContract'.
+runListOperator :: String -> String -> Either String Value
+runListOperator ty expr = exprToJson . snd <$> runContract (listOperatorContract ty expr) (object []) []
+
+listOperatorTests :: TestTree
+listOperatorTests = testGroup "Lists: :: and ++"
+  [ testGroup "Values"
+      [ evaluatesTo "cons onto a literal" "list<int>" "1 :: [2, 3]" [1, 2, 3]
+      , evaluatesTo ":: groups to the right, down to a declared []" "list<int>" "1 :: 2 :: []" [1, 2]
+      , evaluatesTo "++ chains" "list<int>" "[1, 2] ++ [3] ++ []" [1, 2, 3]
+      , evaluatesTo "[] on the left of ++" "list<int>" "[] ++ [1]" [1]
+      , evaluatesTo ":: and ++ at the same level, to the right" "list<int>" "0 :: [1] ++ [2]" [0, 1, 2]
+      , evaluatesTo "+ and - bind tighter than ::" "list<int>" "1 + 2 :: [3 - 1]" [3, 2]
+      , evaluatesTo "no spaces: ++ is one operator and + is still +" "list<int>" "1+1 :: [2]++[3]" [2, 2, 3]
+      , testCase "[] as the head of a list of lists" $
+          runListOperator "list<list<int>>" "[] :: [[1]]"
+            @?= Right (object ["r" .= [[] :: [Int], [1]], "s" .= (0 :: Int)])
+      , testCase "constructors take the declared variant on both operators" $
+          runListOperator "list<variant { A | B }>" "#A :: [#B] ++ [#A]"
+            @?= Right
+              ( object
+                  [ "r" .= [object ["A" .= Null], object ["B" .= Null], object ["A" .= Null]]
+                  , "s" .= (0 :: Int)
+                  ]
+              )
+      , evaluatesTo ":: without a declared type, as a generator source" "list<int>" "[x for x in 1 :: [2]]" [1, 2]
+      , evaluatesTo "++ without a declared type, as a generator source" "list<int>" "[x for x in [1] ++ [2]]" [1, 2]
+      , evaluatesTo "without a declared type, the head decides, so [] may be the tail" "list<int>" "[x for x in 1 :: []]" [1]
+      ]
+  , testGroup "Evaluation order: left operand first"
+      [ testCase "::" $
+          runListOperator "list<int>" "mark(1) :: [mark(2)]"
+            @?= Right (object ["r" .= [1, 2 :: Int], "s" .= (12 :: Int)])
+      , testCase "++" $
+          runListOperator "list<int>" "[mark(1)] ++ [mark(2)]"
+            @?= Right (object ["r" .= [1, 2 :: Int], "s" .= (12 :: Int)])
+      ]
+  , testGroup "Type errors"
+      [ rejected "a non-list on the right of ++" "[1] ++ 2"
+          "right operand of ++ has wrong type: expected list<int>, inferred int"
+      , rejected "a non-list on the right of ::" "1 :: 2"
+          "right operand of :: has wrong type: expected list<int>, inferred int"
+      , rejected "a head of the wrong type" "true :: [1]"
+          "left operand of :: has wrong type: expected int, inferred bool"
+      , rejected "a list as the head of a list of ints" "[1] :: [2]"
+          "left operand of :: has wrong type: expected int, found a list literal"
+      , rejected "without a declared type, the head decides, so the tail is the one reported" "[x for x in true :: [1]]"
+          "element 1 of the list literal has wrong type: expected bool, inferred int"
+      , rejected "a non-list on the left of ++, without a declared type" "[x for x in 1 ++ [2]]"
+          "left operand of ++ must be a list, but it has type int."
+      , rejected "without a declared type, the left operand of ++ decides the type, so it cannot be []"
+          "[x for x in [] ++ [1]]"
+          "Cannot infer the element type of `[]`"
+      , testCase "++ binds tighter than ==, and lists are not comparable" $
+          typeCheckFailureWith "lists and variants are not comparable" $
+            listOperatorContract "bool" "[1] ++ [] == [1]"
+      ]
+  , testGroup "Storage initialization"
+      [ testCase ":: reads the field it is about to write" $
+          typeCheckFailureWith "`storage.r` is read before it is initialized" $
+            listOperatorContract "list<int>" "1 :: storage.r"
+      , testCase "++ reads the field it is about to write" $
+          typeCheckFailureWith "`storage.r` is read before it is initialized" $
+            listOperatorContract "list<int>" "storage.r ++ [1]"
+      ]
+  , testGroup "Lists sample (end to end)"
+      [ testCase "push puts the argument in front" $ do
+          src <- readFile "samples/Lists.smartts"
+          fmap (exprToJson . snd) (runContract src listsInit [("push", object ["x" .= (0 :: Int)])])
+            @?= Right (object ["xs" .= [0, 1, 2, 3, 4 :: Int], "grid" .= ([] :: [[Int]])])
+      , testCase "append adds the argument at the end" $ do
+          src <- readFile "samples/Lists.smartts"
+          fmap (exprToJson . snd) (runContract src listsInit [("append", object ["ys" .= [5, 6 :: Int]])])
+            @?= Right (object ["xs" .= [1, 2, 3, 4, 5, 6 :: Int], "grid" .= ([] :: [[Int]])])
+      ]
+  ]
+  where
+    evaluatesTo name ty expr expected =
+      testCase name $
+        runListOperator ty expr @?= Right (object ["r" .= (expected :: [Int]), "s" .= (0 :: Int)])
+    rejected name expr msg =
+      testCase name $ typeCheckFailureWith msg $ listOperatorContract "list<int>" expr
 
 listsInit :: Value
 listsInit = object ["start" .= [1, 2, 3, 4 :: Int]]

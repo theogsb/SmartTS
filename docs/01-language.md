@@ -252,12 +252,14 @@ From highest (evaluated first) to lowest (evaluated last):
 | 1 (highest) | unary `!` |
 | 2 | `*`, `/`, `%` |
 | 3 | `+`, `-` |
-| 4 | `==`, `!=`, `<=`, `>=`, `<`, `>` |
-| 5 | `&&` |
-| 6 (lowest) | `\|\|` |
+| 4 | `::`, `++` |
+| 5 | `==`, `!=`, `<=`, `>=`, `<`, `>` |
+| 6 | `&&` |
+| 7 (lowest) | `\|\|` |
 
-All binary operators at the same level are **left-associative**:
-`1 - 2 - 3` means `(1 - 2) - 3`.
+Arithmetic and boolean operators are **left-associative**: `1 - 2 - 3` means `(1 - 2) - 3`.
+`::` and `++` are **right-associative**, so `1 :: 2 :: xs` means `1 :: (2 :: xs)` and `0 :: xs ++ ys` means `0 :: (xs ++ ys)`.
+Comparisons do not chain: `a == b == c` is a parse error.
 
 Use parentheses to override precedence: `(a + b) * c`.
 
@@ -316,6 +318,17 @@ A record literal may not repeat a field name.
 A comprehension is `[element clause clause …]`. The first clause must be a
 generator (`for name in expression`); later clauses may be generators or
 guards (`if expression`) in any order. `for` and `in` are reserved words.
+
+Two operators build lists from other lists:
+
+| Operator | Meaning | Operand types | Result | Example |
+|----------|---------|---------------|--------|---------|
+| `x :: xs` | Cons: `x` in front of `xs` | `T`, `list<T>` | `list<T>` | `1 :: [2, 3]` is `[1, 2, 3]` |
+| `xs ++ ys` | Concatenation | `list<T>`, `list<T>` | `list<T>` | `[1, 2] ++ [3]` is `[1, 2, 3]` |
+
+Both evaluate the left operand first.
+Under a declared type, `[]` may appear on either side, as in `val xs: list<int> = 1 :: [];`.
+Without one, the left operand decides the type, so `1 :: []` works but `[] ++ [1]` does not: its left operand is a `[]` with no type.
 
 The interpreter evaluates lists and comprehensions, as described in [06-interpreter.md](06-interpreter.md#lists).
 `samples/Lists.smartts` is a complete example.

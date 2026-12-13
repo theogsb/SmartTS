@@ -81,8 +81,10 @@ operators =
   , [ InfixL (Mul <$ symbol "*")
     , InfixL (Div <$ symbol "/")
     , InfixL (Mod <$ symbol "%") ]
-  , [ InfixL (Add <$ symbol "+")
+  , [ InfixL (Add <$ plusOperator)
     , InfixL (Sub <$ symbol "-") ]
+  , [ InfixR (Cons   <$ symbol "::")
+    , InfixR (Concat <$ symbol "++") ]
   , [ InfixN (Eq  <$ symbol "==")
     , InfixN (Neq <$ symbol "!=")
     , InfixN (Lte <$ symbol "<=")
@@ -95,9 +97,30 @@ operators =
 ```
 
 Each inner list is one **precedence level**. Lists earlier in the outer list
-bind tighter. `InfixL` means left-associative; `InfixN` means
+bind tighter. `InfixL` means left-associative; `InfixR` means
+right-associative (`1 :: 2 :: xs` is `1 :: (2 :: xs)`); `InfixN` means
 non-associative (you cannot chain `a == b == c`); `Prefix` means a unary
 prefix operator.
+
+`::` and `++` sit between `+`/`-` and the comparisons, so `1 + 2 :: xs` is
+`(1 + 2) :: xs` and `xs ++ ys == zs` is `(xs ++ ys) == zs`.
+They are right-associative because `::` only makes sense that way: in
+`1 :: 2 :: []`, the right operand of each `::` must be a list.
+
+### Why `+` is not `symbol "+"`
+
+`makeExprParser` tries the levels from the tightest, so `+` is tried before `++`.
+With `symbol "+"`, the first `+` of `xs ++ ys` would be taken as an addition,
+and the parser would then fail on the second `+`.
+`+` is parsed by `plusOperator` instead:
+
+```haskell
+plusOperator = lexeme (try (char '+' <* notFollowedBy (char '+')))
+```
+
+It accepts a `+` only when the next character is not another `+`.
+`try` undoes the consumed `+` when that check fails, so the `++` level can read both characters.
+`-` needs no such care, because no operator starts with `-` besides `-` itself.
 
 ---
 

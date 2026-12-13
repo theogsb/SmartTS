@@ -104,6 +104,12 @@ evalExpr (ListComp ty body clauses) = ListLit ty <$> go clauses
         CBool _ False -> return []
         _ -> interpretBug "comprehension guard was not bool after type check"
 
+evalExpr (Cons ty h t) = do
+  x <- evalExpr h
+  xs <- evalList t
+  return (ListLit ty (x : xs))
+evalExpr (Concat ty a b) = ListLit ty <$> ((++) <$> evalList a <*> evalList b)
+
 -- Variants
 evalExpr (VariantCons ty tag e) = VariantCons ty tag <$> evalExpr e
 
@@ -281,6 +287,13 @@ valuesEqual (Record _ a) (Record _ b) =
     sameField (n1, v1) (n2, v2) = n1 == n2 && valuesEqual v1 v2
 valuesEqual _ _                       =
   interpretBug "== on values of different shapes after type check"
+
+evalList :: TypedExpr -> EvalM [TypedExpr]
+evalList e = do
+  v <- evalExpr e
+  case v of
+    ListLit _ items -> return items
+    _ -> interpretBug "expected list subexpression after type check"
 
 evalInt :: TypedExpr -> EvalM Int
 evalInt e = do

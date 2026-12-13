@@ -190,8 +190,17 @@ generator's source is evaluated each time `go` reaches it, inside the
 a name bound by an earlier one: `[y for xs in xss for y in xs]`. When the
 comprehension ends, every generator name is gone and any shadowed value is back.
 
-`samples/Lists.smartts` stores lists, filters them and builds a nested list,
-and runs with `--originate` and `--call`.
+`h :: t` and `a ++ b` also evaluate to a list literal.
+Both evaluate the left operand first, then the right one, which matters when an operand calls a `@private` method that writes the storage.
+The helper `evalList` evaluates an operand and takes the elements out of the resulting `ListLit`; after type checking that operand is always a list.
+
+```haskell
+evalExpr (Cons ty h t)   -- x <- evalExpr h; xs <- evalList t; ListLit ty (x : xs)
+evalExpr (Concat ty a b) -- ListLit ty (items of a ++ items of b)
+```
+
+`samples/Lists.smartts` stores lists, filters them, builds a nested list,
+puts an item in front (`push`) and appends a list (`append`), and runs with `--originate` and `--call`.
 
 ---
 

@@ -31,6 +31,7 @@ The suite is grouped into these top-level test groups:
 | `Return on every path` | Methods that must reach a `return`, and `unit` methods that reach their end |
 | `Type checker: record literals` | Repeated field names are rejected |
 | `Interpreter: lists` | `withLocal`, list literals, comprehensions and the JSON codec for lists, on hand-built typed trees |
+| `Lists: :: and ++` | The two list operators end to end: values, evaluation order, type errors, storage initialization and the `push` and `append` entrypoints of `samples/Lists.smartts` |
 
 The end-to-end tests parse, type-check and run a sample.
 The ones that use `samples/Variants.smartts`, `samples/Lists.smartts` and the `match` contract are the acceptance tests of the type-checking work.
