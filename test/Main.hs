@@ -627,29 +627,29 @@ variantAndListValueTests = testGroup "Type checker: variant and list values"
             "contract C { storage: { v: variant { Some(int) | None } }; "
               ++ "@originate init(): unit { storage.v = #None; return (); } }"
       , testCase "The tag is not in the variant" $
-          typeCheckFailureWith "expected variant { Some(int) | None }, inferred variant { Other(int) }" $
+          typeCheckFailureWith "initializer of val `o` uses tag `Other`, which is not part of variant { Some(int) | None }" $
             withMethod "" "unit" "val o: variant { Some(int) | None } = #Other(1); return ();"
       , testCase "The payload has the wrong type" $
-          typeCheckFailureWith "inferred variant { Some(bool) }" $
+          typeCheckFailureWith "payload of `#Some` has wrong type: expected int, inferred bool" $
             withMethod "" "unit" "val x: variant { Some(int) | None } = #Some(true); return ();"
       , testCase "The payload is missing" $
-          typeCheckFailureWith "inferred variant { Some }" $
+          typeCheckFailureWith "payload of `#Some` has wrong type: expected int, inferred unit" $
             withMethod "" "unit" "val x: variant { Some(int) | None } = #Some; return ();"
       , testCase "A payload where none is expected" $
-          typeCheckFailureWith "inferred variant { None(int) }" $
+          typeCheckFailureWith "payload of `#None` has wrong type: expected unit, inferred int" $
             withMethod "" "unit" "val x: variant { Some(int) | None } = #None(1); return ();"
       , testCase "A constructor where an int is expected" $
-          typeCheckFailureWith "return value has wrong type: expected int, inferred variant { A }" $
+          typeCheckFailureWith "return value has wrong type: expected int, found the constructor `#A`" $
             withMethod "" "int" "return #A;"
       , testCase "A wrong tag in a nested constructor" $
           typeCheckFailure $
             withMethod "" "unit" "val o: variant { Wrap(variant { A | B }) | N } = #Wrap(#C); return ();"
       , testCase "A wrong tag as an argument names the argument" $
-          typeCheckFailureWith "argument to `g` has wrong type" $
+          typeCheckFailureWith "argument to `g` uses tag `Other`" $
             "contract C { storage: { x: int }; g(v: variant { Some(int) | None }): unit { return (); } "
               ++ "@entrypoint f(): unit { return g(#Other); } }"
       , testCase "A wrong constructor assigned to the storage" $
-          typeCheckFailureWith "assignment has wrong type" $
+          typeCheckFailureWith "assignment uses tag `Ok`" $
             "contract C { storage: { v: variant { Some(int) | None } }; "
               ++ "@originate init(): unit { storage.v = #Ok(1); return (); } }"
       , testCase "The tags keep their order: a constructor does not reorder them" $
@@ -689,7 +689,7 @@ variantAndListValueTests = testGroup "Type checker: variant and list values"
       , testCase "A list of lists with the same type" $
           typeCheckSuccess $ withMethod "" "unit" "val n: list<list<int>> = [[1, 2], [3]]; return ();"
       , testCase "The element type does not match the annotation" $
-          typeCheckFailureWith "expected list<bool>, inferred list<int>" $
+          typeCheckFailureWith "element 1 of the list literal has wrong type: expected bool, inferred int" $
             withMethod "" "unit" "val b: list<bool> = [1]; return ();"
       , testCase "Mixed element types name the position" $
           typeCheckFailureWith "element 2 of the list literal has wrong type: expected int, inferred bool" $
@@ -698,14 +698,44 @@ variantAndListValueTests = testGroup "Type checker: variant and list values"
           typeCheckFailureWith "element 3 of the list literal has wrong type: expected int, inferred bool" $
             withMethod "" "unit" "val y: list<int> = [1, 2, true]; return ();"
       , testCase "A list where a non-list is expected" $
-          typeCheckFailureWith "expected int, inferred list<never>" $
+          typeCheckFailureWith "expected int, found the empty list `[]`" $
             withMethod "" "unit" "val n: int = []; return ();"
-      , testCase "The first element decides: different constructors do not mix (limitation)" $
-          typeCheckFailureWith "element 2 of the list literal has wrong type: expected variant { A }, inferred variant { B }" $
+      , testCase "Different constructors of the declared variant mix in a list" $
+          typeCheckSuccess $
             withMethod "" "unit" "val xs: list<variant { A | B }> = [#A, #B]; return ();"
-      , testCase "The first element decides: [] first, then a list (limitation)" $
-          typeCheckFailureWith "element 2 of the list literal has wrong type: expected list<never>, inferred list<int>" $
+      , testCase "Under a declared type, [] may come before a list" $
+          typeCheckSuccess $
             withMethod "" "unit" "val xs: list<list<int>> = [[], [1]]; return ();"
+      ]
+
+  , testGroup "Declared type (checkExpr)"
+      [ testCase "[] inside a record element takes the field type, in any position" $
+          typeCheckSuccess $
+            "contract C { storage: { r: list<{ a: list<int> }> }; "
+              ++ "@entrypoint f(): unit { storage.r = [{ a: [] }, { a: [1] }]; return (); } }"
+      , testCase "[] as a payload takes the payload type from the storage field" $
+          typeCheckSuccess $
+            "contract C { storage: { r: variant { Some(list<int>) | None } }; "
+              ++ "@entrypoint f(): unit { storage.r = #Some([]); return (); } }"
+      , testCase "A declared empty list is a valid comprehension source" $
+          typeCheckSuccess $
+            "contract C { storage: { r: list<int> }; "
+              ++ "@entrypoint f(): unit { val e: list<int> = []; storage.r = [x + 1 for x in e]; return (); } }"
+      , testCase "[] with no declared type is an error" $
+          typeCheckFailureWith "Cannot infer the element type of `[]`" $
+            "contract C { storage: { r: bool }; "
+              ++ "@entrypoint f(): unit { storage.r = [] == []; return (); } }"
+      , testCase "A record checked against a declared type rejects a repeated field" $
+          typeCheckFailureWith "Duplicate field `x` in record literal" $
+            withMethod "" "unit" "val q: { x: int } = { x: 1, x: 2 }; return ();"
+      , testCase "The typed tree: [] is annotated with the declared list type" $
+          case parseContractFromString (withMethod "" "unit" "val e: list<int> = []; return ();") of
+            Left err -> assertFailure (show err)
+            Right c -> case typeCheckContract c of
+              Left err -> assertFailure err
+              Right (Contract _ _ [MethodDecl _ _ _ _ (SequenceStmt [ValDeclStmt "e" _ lit, _])]) ->
+                exprAnn lit @?= TList TInt
+              Right other -> assertFailure ("unexpected typed tree: " ++ show other)
       ]
 
   , testGroup "Equality (== and !=)"
@@ -741,7 +771,7 @@ variantAndListValueTests = testGroup "Type checker: variant and list values"
           typeCheckFailureWith "Cannot compare values of type list<int>" $
             withMethod "" "bool" "return [1] == [1];"
       , testCase "The empty list is not comparable either" $
-          typeCheckFailureWith "Cannot compare values of type list<never>" $
+          typeCheckFailureWith "Cannot infer the element type of `[]`" $
             withMethod "q: list<int>" "bool" "return [] == q;"
       , testCase "A list on the right side is refused" $
           typeCheckFailureWith "Cannot compare values of type list<int>" $
@@ -937,8 +967,8 @@ comprehensionTypeTests = testGroup "Type checker: list comprehension"
       , testCase "The body may be a constructor: its partial type fits the declared variant" $
           typeCheckSuccess $
             withMethod "q: list<int>" "unit" "val r: list<variant { Ok(int) | Err }> = [#Ok(x) for x in q]; return ();"
-      , testCase "An empty source is allowed: the element has type never" $
-          typeCheckSuccess $
+      , testCase "An empty literal source needs a declared type" $
+          typeCheckFailureWith "Cannot infer the element type of `[]`" $
             withMethod "" "unit" "val r: list<int> = [x + 1 for x in []]; return ();"
       , testCase "The generator name shadows a parameter only inside the comprehension" $
           typeCheckSuccess $
@@ -999,10 +1029,10 @@ comprehensionTypeTests = testGroup "Type checker: list comprehension"
           typeCheckFailureWith "element 2 of the list literal has wrong type: expected int, inferred bool." $
             withMethod "" "unit" "val r: list<int> = [x for x in [1, true]]; return ();"
       , testCase "The result must fit the declared type" $
-          typeCheckFailureWith "initializer of val `r` has wrong type: expected list<bool>, inferred list<int>." $
+          typeCheckFailureWith "element of the list comprehension has wrong type: expected bool, inferred int." $
             withMethod "q: list<int>" "unit" "val r: list<bool> = [x for x in q]; return ();"
       , testCase "A constructor in the body must still fit the declared variant" $
-          typeCheckFailureWith "expected list<variant { Err }>, inferred list<variant { Ok(int) }>" $
+          typeCheckFailureWith "element of the list comprehension uses tag `Ok`, which is not part of variant { Err }" $
             withMethod "q: list<int>" "unit" "val r: list<variant { Err }> = [#Ok(x) for x in q]; return ();"
       ]
   ]

@@ -2,7 +2,7 @@ module SmartTS.TypeCheck
   ( typeCheckContract
   ) where
 
-import Control.Monad(unless, when, zipWithM_)
+import Control.Monad(unless, when, zipWithM)
 import Control.Monad.State
 import Data.List (intercalate, nub)
 import qualified Data.Map.Strict as M
@@ -148,29 +148,25 @@ checkMethod c m =
 checkStmt :: Stmt () -> TcM (Stmt Type)
 checkStmt (SequenceStmt ss) = SequenceStmt <$> mapM checkStmt ss
 checkStmt (ReturnStmt e) = do
-  te <- inferExpr e
   expected <- gets envReturnType
-  lift $ expectType "return value" (exprAnn te) expected
+  te <- checkExpr "return value" expected e
   return (ReturnStmt te)
 checkStmt (VarDeclStmt n typ e) = do
   noDuplicateLocal n
   lift $ expectWellFormed ("Local `" ++ n ++ "`") typ
-  te <- inferExpr e
-  lift $ expectType ("initializer of var `" ++ n ++ "`") (exprAnn te) typ
+  te <- checkExpr ("initializer of var `" ++ n ++ "`") typ e
   modify $ insertLocal n LocalMutable typ
   return (VarDeclStmt n typ te)
 checkStmt (ValDeclStmt n typ e) = do
   noDuplicateLocal n
   lift $ expectWellFormed ("Local `" ++ n ++ "`") typ
-  te <- inferExpr e
-  lift $ expectType ("initializer of val `" ++ n ++ "`") (exprAnn te) typ
+  te <- checkExpr ("initializer of val `" ++ n ++ "`") typ e
   modify $ insertLocal n LocalImmutable typ
   return (ValDeclStmt n typ te)
 checkStmt (AssignmentStmt lv e) = do
   checkAssignable lv
   tl <- typeOfLValue lv
-  te <- inferExpr e
-  lift $ expectType "assignment" (exprAnn te) tl
+  te <- checkExpr "assignment" tl e
   return (AssignmentStmt lv te)
 checkStmt (IfStmt cond thn mel) = do
   tc <- inferExpr cond
@@ -312,9 +308,7 @@ inferExpr (Lte () a b)  = inferIntCmp  (Lte TBool) a b
 inferExpr (Gt () a b)   = inferIntCmp  (Gt TBool)  a b
 inferExpr (Gte () a b)  = inferIntCmp  (Gte TBool) a b
 inferExpr (Record () pairs) = do
-  case duplicates (map fst pairs) of
-    d : _ -> tcError $ "Duplicate field `" ++ d ++ "` in record literal."
-    [] -> return ()
+  requireDistinctFields pairs
   tpairs <- mapM (\(k, e) -> (,) k <$> inferExpr e) pairs
   let fields = [(k, exprAnn te) | (k, te) <- tpairs]
   return (Record (TRecord fields) tpairs)
@@ -328,28 +322,74 @@ inferExpr (Call () name args) = do
         tcError $
           "Function `" ++ name ++ "` expects " ++ show (length expected)
             ++ " argument(s) but got " ++ show (length args) ++ "."
-      targs <- mapM inferExpr args
-      zipWithM_
-        (\ta ex -> lift $ expectType ("argument to `" ++ name ++ "`") (exprAnn ta) ex)
-        targs
-        expected
+      targs <- zipWithM (checkExpr ("argument to `" ++ name ++ "`")) expected args
       return (Call (returnType sig) name targs)
 inferExpr (VariantCons () tag payload) = do
   tpayload <- inferExpr payload
   return (VariantCons (TVariant [(tag, exprAnn tpayload)]) tag tpayload)
-inferExpr (ListLit () []) = return (ListLit (TList TNever) [])
+inferExpr (ListLit () []) =
+  tcError
+    "Cannot infer the element type of `[]`; declare it with a type, as in `val xs: list<int> = [];`."
 inferExpr (ListLit () (first : rest)) = do
   tfirst <- inferExpr first
-  trest <- mapM inferExpr rest
-  zipWithM_
-    (\i te -> lift $ expectType ("element " ++ show i ++ " of the list literal") (exprAnn te) (exprAnn tfirst))
-    [2 :: Int ..]
-    trest
+  trest <- zipWithM (\i e -> checkExpr (listElement i) (exprAnn tfirst) e) [2 :: Int ..] rest
   return (ListLit (TList (exprAnn tfirst)) (tfirst : trest))
 inferExpr (ListComp () body clauses) = withSavedEnv $ do
   tclauses <- mapM checkClause clauses
   tbody <- inferExpr body
   return (ListComp (TList (exprAnn tbody)) tbody tclauses)
+
+requireDistinctFields :: [(Name, Expr ())] -> TcM ()
+requireDistinctFields pairs =
+  case duplicates (map fst pairs) of
+    d : _ -> tcError $ "Duplicate field `" ++ d ++ "` in record literal."
+    [] -> return ()
+
+listElement :: Int -> String
+listElement i = "element " ++ show i ++ " of the list literal"
+
+-- | Check an expression against the type declared for the place where it appears.
+-- The forms that cannot know their whole type take it from here; every other
+-- form is inferred and compared.
+checkExpr :: String -> Type -> Expr () -> TcM (Expr Type)
+checkExpr _ expected@(TList elemType) (ListLit () es) =
+  ListLit expected <$> zipWithM (\i e -> checkExpr (listElement i) elemType e) [1 :: Int ..] es
+checkExpr ctx expected (ListLit () []) =
+  tcError $ ctx ++ " has wrong type: expected " ++ prettyType expected ++ ", found the empty list `[]`."
+checkExpr ctx expected (ListLit () _) =
+  tcError $ ctx ++ " has wrong type: expected " ++ prettyType expected ++ ", found a list literal."
+checkExpr _ expected@(TList elemType) (ListComp () body clauses) = withSavedEnv $ do
+  tclauses <- mapM checkClause clauses
+  tbody <- checkExpr "element of the list comprehension" elemType body
+  return (ListComp expected tbody tclauses)
+checkExpr ctx expected (VariantCons () tag payload) =
+  case expected of
+    TVariant alts ->
+      case lookup tag alts of
+        Just payloadType ->
+          VariantCons expected tag <$> checkExpr ("payload of `#" ++ tag ++ "`") payloadType payload
+        Nothing ->
+          tcError $ ctx ++ " uses tag `" ++ tag ++ "`, which is not part of " ++ prettyType expected ++ "."
+    _ ->
+      tcError $ ctx ++ " has wrong type: expected " ++ prettyType expected ++ ", found the constructor `#" ++ tag ++ "`."
+checkExpr ctx expected (Record () pairs) = do
+  requireDistinctFields pairs
+  case expected of
+    TRecord fields
+      | map fst fields == map fst pairs ->
+          Record expected
+            <$> zipWithM
+              (\(n, t) (_, e) -> (,) n <$> checkExpr ("field `" ++ n ++ "`") t e)
+              fields
+              pairs
+    _ ->
+      tcError $
+        ctx ++ " has wrong type: expected " ++ prettyType expected ++ ", found a record with fields "
+          ++ intercalate ", " ["`" ++ n ++ "`" | (n, _) <- pairs] ++ "."
+checkExpr ctx expected e = do
+  te <- inferExpr e
+  lift $ expectType ctx (exprAnn te) expected
+  return te
 
 checkClause :: CompClause () -> TcM (CompClause Type)
 checkClause (CompGen name source) = do
@@ -429,7 +469,6 @@ expectType ctx got expected =
         ctx ++ " has wrong type: expected " ++ prettyType expected ++ ", inferred " ++ prettyType got ++ "."
 
 conforms :: Type -> Type -> Bool
-conforms TNever _ = True
 conforms (TList a) (TList b) = conforms a b
 conforms (TRecord as) (TRecord bs) =
   length as == length bs && and (zipWith (\(n1, t1) (n2, t2) -> n1 == n2 && conforms t1 t2) as bs)
@@ -447,7 +486,6 @@ typesEqual :: Type -> Type -> Bool
 typesEqual TInt  TInt  = True
 typesEqual TBool TBool = True
 typesEqual TUnit TUnit = True
-typesEqual TNever TNever = True
 typesEqual (TRecord as) (TRecord bs) = namedTypesEqual as bs
 typesEqual (TVariant as) (TVariant bs) = namedTypesEqual as bs
 typesEqual (TList a) (TList b) = typesEqual a b
@@ -462,7 +500,6 @@ prettyType :: Type -> String
 prettyType TInt  = "int"
 prettyType TBool = "bool"
 prettyType TUnit = "unit"
-prettyType TNever = "never"
 prettyType (TRecord fs) =
   "{"
     ++ concat
@@ -485,7 +522,6 @@ checkTypeWF :: Type -> Either String ()
 checkTypeWF TInt = Right ()
 checkTypeWF TBool = Right ()
 checkTypeWF TUnit = Right ()
-checkTypeWF TNever = Right ()
 checkTypeWF t@(TRecord fields) = checkNamedEntries "field" t fields
 checkTypeWF t@(TVariant alts) = checkNamedEntries "tag" t alts
 checkTypeWF (TList el) = checkTypeWF el

@@ -176,8 +176,9 @@ inferExpr :: Expr () -> TcM (Expr Type)
 It returns the same expression with every node annotated with its type.
 It reads the environment with `gets`.
 Only `checkStmt` extends the bindings map for the statements that follow; a list comprehension adds the names of its generators inside `withSavedEnv`, so they disappear when it ends.
+Where a type is declared, the expression is checked against it with `checkExpr` instead; see [Checking against the declared type](#checking-against-the-declared-type).
 
-Summary of the rules:
+Summary of the rules for inference:
 
 | Expression | Type |
 |------------|------|
@@ -194,9 +195,9 @@ Summary of the rules:
 | `+`, `-`, `*`, `/`, `%` | `int` (requires both operands `int`) |
 | `<`, `<=`, `>`, `>=` | `bool` (requires both operands `int`) |
 | `==`, `!=` | `bool` (requires both operands comparable, and of the **same** type) |
-| `#Tag(e)` | `variant { Tag(T) }` where `T` is the type of `e` (a *partial* type, see below) |
-| `[]` | `list<never>` (a *partial* type, see below) |
-| `[e1, …, en]` | `list<T>` where `T` is the type of `e1`; every other `ei` must fit `T` |
+| `#Tag(e)` | `variant { Tag(T) }` where `T` is the type of `e` (a *partial* type, see [Constructors without a declared type](#constructors-without-a-declared-type)) |
+| `[]` | error: the element type is known only from a declared type |
+| `[e1, …, en]` | `list<T>` where `T` is the type of `e1`; every other `ei` is checked against `T` |
 | `[b for x in xs if g …]` | `list<B>` where `B` is the type of `b`; see [List comprehensions](#list-comprehensions) |
 
 ### Type equality
@@ -220,50 +221,65 @@ This applies to storage fields, parameters, return types, and the types of `val`
 The error says where the type was written, for example
 ``Local `x` has an ill-formed type: duplicate tag `A` in variant { A | A }.``
 
-### Values that carry only part of their type
+### Checking against the declared type
 
-The checker has a single mode: every expression infers its own type, from the bottom up, and the
-result is compared with the declared type.
-Two expressions cannot know their whole type from themselves:
+The checker has two modes.
+`inferExpr` computes the type of an expression from the bottom up.
+`checkExpr` checks an expression against the type declared for the place where it appears:
 
-- `#Ok(1)` does not say *which* variant it belongs to.
-  It could be `variant { Ok(int) | Err }` or `variant { Ok(int) | Pending }`.
-- `[]` does not say the type of its elements.
+```haskell
+checkExpr :: String -> Type -> Expr () -> TcM (Expr Type)
+```
 
-Instead of receiving the expected type from outside, each one infers a **partial type**:
-`#Ok(1)` has type `variant { Ok(int) }` and `[]` has type `list<never>`.
-`never` is the type of no value at all, so it fits anywhere.
-The comparison with the declared type is then not equality, but `conforms got expected`
-(used by `return`, `val`, `var`, assignment, call arguments and conditions):
+The first argument says where the expression is, for the error message.
+A type is declared in five places: `return` (the return type of the method), `val` and `var` (the written type), an assignment (the type of the left-hand side) and a call argument (the type of the parameter).
+Everywhere else, such as conditions, operands and the two sides of `==`, the expression is inferred.
+This is a minimal form of bidirectional type checking: the checker checks when a type is declared, and infers otherwise.
 
-1. `never` fits any type.
-2. `list<a>` fits `list<b>` if `a` fits `b`.
-3. A record fits another if it has the same fields, in the same order, and each field type fits.
-4. A variant fits another if each of its tags appears in the other, in the same relative order,
-   and each payload fits.
-   The order is kept because the `or` of Michelson is an ordered tree.
+`checkExpr` has its own rule only for the forms that cannot know their whole type from themselves:
 
-For every other pair of types, `conforms` is equality.
-It is not symmetric: `list<never>` fits `list<int>`, but `list<int>` does not fit `list<never>`.
+| Form | Checked against | Rule |
+|------|-----------------|------|
+| `[e1, …, en]`, including `[]` | `list<T>` | each `ei` is checked against `T`; the node is annotated `list<T>` |
+| `[b for …]` | `list<T>` | the clauses are inferred as usual, and the body is checked against `T` |
+| `#Tag(e)` | a variant with `Tag(P)` | `e` is checked against `P`; the node is annotated with the whole variant |
+| `{ k1: e1, … }` | a record with the same field names, in the same order | each `ei` is checked against the type of its field; no field name may repeat |
+
+Any other expression is inferred, and its type is compared with the declared one by `expectType`.
+One of these four forms against a type of another shape gets its own message, such as ``expected int, found the empty list `[]` `` or ``uses tag `Other`, which is not part of variant { Some(int) | None }``.
+
+The declared type goes down into elements, fields and payloads, so a nested `[]` gets its type too:
 
 | Program | Result |
 |---------|--------|
-| `val r: variant { Ok(int) \| Err } = #Ok(1);` | accepted |
-| `val n: list<list<int>> = [[1], []];` | accepted |
+| `val e: list<int> = [];` | accepted; the node is annotated `list<int>` |
+| `val n: list<list<int>> = [[], [1]];` | accepted |
+| `val xs: list<variant { A \| B }> = [#A, #B];` | accepted |
 | `storage.r = { a: [], n: 1 };` | accepted |
-| `val o: variant { Some(int) \| None } = #Other(1);` | ``expected variant { Some(int) \| None }, inferred variant { Other(int) }`` |
-| `val x: variant { Some(int) \| None } = #Some(true);` | ``inferred variant { Some(bool) }`` |
+| `val o: variant { Some(list<int>) \| None } = #Some([]);` | accepted |
+| `val o: variant { Some(int) \| None } = #Other(1);` | ``initializer of val `o` uses tag `Other`, which is not part of variant { Some(int) \| None }`` |
+| `val x: variant { Some(int) \| None } = #Some(true);` | ``payload of `#Some` has wrong type: expected int, inferred bool`` |
 | `val y: list<int> = [1, true];` | ``element 2 of the list literal has wrong type: expected int, inferred bool`` |
 
-Two limitations follow from this design, and both are deliberate:
+Without a declared type, `[]` is an error:
+``Cannot infer the element type of `[]`; declare it with a type, as in `val xs: list<int> = [];`.``
+So `[] == []` is rejected.
+A list literal without a declared type takes the type of its first element, and the other elements are checked against it, so `[[1], []]` is accepted on its own and `[[], [1]]` is not.
 
-1. The first element of a list literal decides the type of the list.
-   `[#A, #B]` and `[[], [1]]` are rejected.
-   To build a list of different constructors, declare each element with a `val` of the full variant type.
-2. The typed tree keeps the partial type: the node for `#Ok(1)` is annotated `variant { Ok(int) }`, and the one for `[]`, `list<never>`.
-   The interpreter never reads that annotation.
-   Code generation will need the whole type (`LEFT t`, `NIL t` in Michelson), so it has to complete it first.
-   `translateType TNever` is an `error` until then.
+### Constructors without a declared type
+
+Where no type is declared, `#Ok(1)` infers the **partial type** `variant { Ok(int) }`, because it does not say which variant it belongs to.
+`expectType` then compares with `conforms got expected`, which is equality except for these rules:
+
+1. `list<a>` fits `list<b>` if `a` fits `b`.
+2. A record fits another if it has the same fields, in the same order, and each field type fits.
+3. A variant fits another if each of its tags appears in the other, in the same relative order,
+   and each payload fits.
+   The order is kept because the `or` of Michelson is an ordered tree.
+
+For example, a parameter `a: variant { A | B }` fits a `val` of type `variant { A | B | C }`.
+The typed tree keeps the partial type in that case: in `match (#A) { … }` the scrutinee is annotated `variant { A }`.
+The interpreter never reads that annotation, but code generation needs the whole type.
 
 ### Comparable types
 
@@ -280,10 +296,10 @@ and not a mismatch between two types.
 
 | Statement | Rule |
 |-----------|------|
-| `return e` | Infer type of `e`; must fit `envReturnType`. |
-| `var x: T = e` | No duplicate local `x`; `T` well formed; infer type of `e`; must fit `T`; add `LocalMutable` binding. |
+| `return e` | Check `e` against `envReturnType`. |
+| `var x: T = e` | No duplicate local `x`; `T` well formed; check `e` against `T`; add `LocalMutable` binding. |
 | `val x: T = e` | Same as `var`, but binding is `LocalImmutable`. |
-| `lv = e` | Check `lv` is assignable; compute type of `lv`; infer type of `e`; must fit. |
+| `lv = e` | Check `lv` is assignable; compute type of `lv`; check `e` against it. |
 | `if (cond) then [else]` | Cond must be `bool`; check each branch with outer env; env unchanged after. |
 | `while (cond) body` | Cond must be `bool`; check body with outer env; env unchanged after. |
 | `match (e) { cases }` | `e` must be a variant; every case must name a tag of it; no tag repeats; every tag appears unless there is a `_`; see [Match](#match). |
@@ -323,10 +339,11 @@ The scrutinee of `match (#A(1)) { … }` has only its own tag, so one case is en
 - `if g`: `g` must fit `bool`.
 - The body is inferred last, with every generator in scope.
   The result is `list<B>`, where `B` is the type of the body.
+  When the comprehension has a declared type `list<T>`, the body is checked against `T` instead, and the result is `list<T>`.
 
 The names of the generators do not exist after the comprehension.
-A source `[]` has type `list<never>`, so the element has type `never`, which fits anywhere: `[x + 1 for x in []]` is `list<int>`.
-The body may be a constructor: `[#Ok(x) for x in xs]` has type `list<variant { Ok(int) }>`, which fits `list<variant { Ok(int) | Err }>`.
+A source has no declared type, so `[x + 1 for x in []]` is rejected; declare the empty list first, as in `val e: list<int> = [];`.
+The body may be a constructor: with a declared type `list<variant { Ok(int) | Err }>`, `[#Ok(x) for x in xs]` checks `#Ok(x)` against the variant, so each node has the whole type.
 
 ### Assignability
 

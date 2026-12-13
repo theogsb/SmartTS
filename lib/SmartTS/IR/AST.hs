@@ -32,7 +32,6 @@ data Type = TInt
           | TRecord [(Name, Type)]
           | TList Type
           | TVariant [(Name, Type)]
-          | TNever
   deriving (Eq, Show)
 
 type Name = String

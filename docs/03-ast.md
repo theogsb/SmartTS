@@ -87,15 +87,14 @@ data Type
   | TRecord [(Name, Type)]
   | TList Type
   | TVariant [(Name, Type)]
-  | TNever
 ```
 
 `TRecord` and `TVariant` carry an **ordered** list of `(name, type)` pairs.
 Order matters for type equality: `{ a: int, b: bool }` and `{ b: bool, a: int }` are
 different types, and so are `variant { A | B }` and `variant { B | A }`.
 
-`TNever` is the element type of the empty list `[]`. No value has it, so it
-fits any type. The parser never produces it; only the type checker does.
+There is no type for the elements of an empty list.
+The type checker annotates `[]` with the list type declared where it appears.
 
 ---
 

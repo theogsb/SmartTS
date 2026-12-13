@@ -322,6 +322,18 @@ The interpreter evaluates lists and comprehensions, as described in [06-interpre
 The type checker gives a list the type `list<T>`, and a comprehension the type `list<B>`, where `B` is the type of its element expression.
 The rules are in [05-type-checker.md](05-type-checker.md).
 
+`[]` does not say the type of its elements, so it takes the type declared where it appears: a `val` or `var`, the return type, a parameter, or the storage field it is assigned to.
+That type also reaches a `[]` nested in a list, a record or a constructor:
+
+```typescript
+val xs: list<int> = [];                 // list<int>
+val n: list<list<int>> = [[], [1]];     // the inner [] is list<int>
+storage.r = { a: [], n: 1 };            // the field type of storage.r
+```
+
+Where no type is declared, `[]` is an error, as in `[] == []` or `[x + 1 for x in []]`.
+Declare it first: `val e: list<int> = []; … [x + 1 for x in e]`.
+
 ### Variants
 
 ```typescript
