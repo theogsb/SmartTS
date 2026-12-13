@@ -21,7 +21,7 @@ The suite is grouped into these top-level test groups:
 |-------|---------------|
 | `Parser Tests` | Parsing of contracts, storage, methods, expressions, statements, lists and variants, and error cases |
 | `Type checker` | Type-checking acceptance and rejection of valid and invalid contracts |
-| `Type checker: variant and list values` | Variant equality and printing, `conforms`, `#Tag(e)`, list literals, checking against a declared type, `==`, well-formed types |
+| `Type checker: variant and list values` | Variant equality and printing, types that do not fit, `#Tag(e)`, list literals, checking against a declared type, whole variant types in the typed tree, `==`, well-formed types |
 | `Type checker: match` | Coverage, bound names and scope of `match` |
 | `Type checker: list comprehension` | Generators, guards, scope of the generator names and the type of the result |
 | `Interpreter` | End-to-end runs of `samples/*.smartts` and the JSON codec for variants |

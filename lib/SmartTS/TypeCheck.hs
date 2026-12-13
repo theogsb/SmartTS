@@ -324,9 +324,10 @@ inferExpr (Call () name args) = do
             ++ " argument(s) but got " ++ show (length args) ++ "."
       targs <- zipWithM (checkExpr ("argument to `" ++ name ++ "`")) expected args
       return (Call (returnType sig) name targs)
-inferExpr (VariantCons () tag payload) = do
-  tpayload <- inferExpr payload
-  return (VariantCons (TVariant [(tag, exprAnn tpayload)]) tag tpayload)
+inferExpr (VariantCons () tag _) =
+  tcError $
+    "Cannot infer the variant type of `#" ++ tag
+      ++ "`; declare it with a type, as in `val v: variant { ... } = #" ++ tag ++ ";`."
 inferExpr (ListLit () []) =
   tcError
     "Cannot infer the element type of `[]`; declare it with a type, as in `val xs: list<int> = [];`."
@@ -435,9 +436,10 @@ inferIntCmp con a b = do
 inferEq :: (Expr Type -> Expr Type -> Expr Type) -> Expr () -> Expr () -> TcM (Expr Type)
 inferEq con a b = do
   ta <- inferExpr a
+  requireComparable (exprAnn ta)
   tb <- inferExpr b
-  mapM_ (requireComparable . exprAnn) [ta, tb]
-  unless (typesEqual (exprAnn ta) (exprAnn tb)) $
+  requireComparable (exprAnn tb)
+  unless (exprAnn ta == exprAnn tb) $
     tcError $
       "Equality requires operands of the same type (got "
         ++ prettyType (exprAnn ta)
@@ -462,39 +464,11 @@ comparable _ = False
 
 expectType :: String -> Type -> Type -> Either String ()
 expectType ctx got expected =
-  if conforms got expected
+  if got == expected
     then Right ()
     else
       Left $
         ctx ++ " has wrong type: expected " ++ prettyType expected ++ ", inferred " ++ prettyType got ++ "."
-
-conforms :: Type -> Type -> Bool
-conforms (TList a) (TList b) = conforms a b
-conforms (TRecord as) (TRecord bs) =
-  length as == length bs && and (zipWith (\(n1, t1) (n2, t2) -> n1 == n2 && conforms t1 t2) as bs)
-conforms (TVariant as) (TVariant bs) = tagsFit as bs
-  where
-    -- Every tag of the first list appears in the second, in the same relative order.
-    tagsFit [] _ = True
-    tagsFit _ [] = False
-    tagsFit xs@((n1, t1) : xs') ((n2, t2) : ys)
-      | n1 == n2 = conforms t1 t2 && tagsFit xs' ys
-      | otherwise = tagsFit xs ys
-conforms a b = typesEqual a b
-
-typesEqual :: Type -> Type -> Bool
-typesEqual TInt  TInt  = True
-typesEqual TBool TBool = True
-typesEqual TUnit TUnit = True
-typesEqual (TRecord as) (TRecord bs) = namedTypesEqual as bs
-typesEqual (TVariant as) (TVariant bs) = namedTypesEqual as bs
-typesEqual (TList a) (TList b) = typesEqual a b
-typesEqual _ _ = False
-
-namedTypesEqual :: [(Name, Type)] -> [(Name, Type)] -> Bool
-namedTypesEqual as bs = length as == length bs && and (zipWith entryEq as bs)
-  where
-    entryEq (n1, t1) (n2, t2) = n1 == n2 && typesEqual t1 t2
 
 prettyType :: Type -> String
 prettyType TInt  = "int"

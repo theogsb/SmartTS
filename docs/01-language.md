@@ -347,6 +347,9 @@ match (s) {                          // consume a value (a statement)
 
 A tag without parentheses has payload `unit`. `match` must cover every tag or
 end with `_`.
+Like `[]`, a constructor does not say its whole type, so it takes the variant declared where it appears, as in `storage.last = #Empty;`.
+Where no type is declared, as in `#A == #B` or `match (#A) { … }`, it is an error.
+A variant does not fit where a variant with more tags is declared: `variant { A | B }` and `variant { A | B | C }` are different types.
 The type checker rejects a `match` that misses a tag, repeats a tag, or examines something that is not a variant.
 The rules are in [05-type-checker.md](05-type-checker.md).
 

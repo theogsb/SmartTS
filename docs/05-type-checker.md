@@ -195,7 +195,7 @@ Summary of the rules for inference:
 | `+`, `-`, `*`, `/`, `%` | `int` (requires both operands `int`) |
 | `<`, `<=`, `>`, `>=` | `bool` (requires both operands `int`) |
 | `==`, `!=` | `bool` (requires both operands comparable, and of the **same** type) |
-| `#Tag(e)` | `variant { Tag(T) }` where `T` is the type of `e` (a *partial* type, see [Constructors without a declared type](#constructors-without-a-declared-type)) |
+| `#Tag(e)` | error: the variant is known only from a declared type |
 | `[]` | error: the element type is known only from a declared type |
 | `[e1, …, en]` | `list<T>` where `T` is the type of `e1`; every other `ei` is checked against `T` |
 | `[b for x in xs if g …]` | `list<B>` where `B` is the type of `b`; see [List comprehensions](#list-comprehensions) |
@@ -211,7 +211,10 @@ Two types are equal if and only if:
 
 For records and variants the order is part of the type: `{ a: int, b: bool }` and
 `{ b: bool, a: int }` are different, and so are `variant { A | B }` and `variant { B | A }`.
-Equality is what `==` and `!=` use.
+This is the `==` that Haskell derives for `Type`.
+`expectType` uses it to compare an inferred type with a declared one, and the operators `==` and `!=` use it to compare their two operands.
+There is no subtyping: no type fits where another is declared.
+See [Why a smaller variant does not fit a bigger one](#why-a-smaller-variant-does-not-fit-a-bigger-one).
 
 ### Well-formed types
 
@@ -261,34 +264,31 @@ The declared type goes down into elements, fields and payloads, so a nested `[]`
 | `val x: variant { Some(int) \| None } = #Some(true);` | ``payload of `#Some` has wrong type: expected int, inferred bool`` |
 | `val y: list<int> = [1, true];` | ``element 2 of the list literal has wrong type: expected int, inferred bool`` |
 
-Without a declared type, `[]` is an error:
+Without a declared type, `[]` and `#Tag` are errors, because neither says its whole type:
 ``Cannot infer the element type of `[]`; declare it with a type, as in `val xs: list<int> = [];`.``
-So `[] == []` is rejected.
+``Cannot infer the variant type of `#Ok`; declare it with a type, as in `val v: variant { ... } = #Ok;`.``
+So `[] == []`, `#A == #B` and `match (#A) { … }` are rejected.
+Every node of the typed tree therefore carries its whole type, which code generation needs.
 A list literal without a declared type takes the type of its first element, and the other elements are checked against it, so `[[1], []]` is accepted on its own and `[[], [1]]` is not.
 
-### Constructors without a declared type
+### Why a smaller variant does not fit a bigger one
 
-Where no type is declared, `#Ok(1)` infers the **partial type** `variant { Ok(int) }`, because it does not say which variant it belongs to.
-`expectType` then compares with `conforms got expected`, which is equality except for these rules:
-
-1. `list<a>` fits `list<b>` if `a` fits `b`.
-2. A record fits another if it has the same fields, in the same order, and each field type fits.
-3. A variant fits another if each of its tags appears in the other, in the same relative order,
-   and each payload fits.
-   The order is kept because the `or` of Michelson is an ordered tree.
-
-For example, a parameter `a: variant { A | B }` fits a `val` of type `variant { A | B | C }`.
-The typed tree keeps the partial type in that case: in `match (#A) { … }` the scrutinee is annotated `variant { A }`.
-The interpreter never reads that annotation, but code generation needs the whole type.
+A variant becomes an `or` in Michelson, and the `or` is a fixed tree: `variant { A | B }` and `variant { A | B | C }` are different Michelson types.
+Michelson has no instruction that turns a value of one into a value of the other; it would take a `match` that rebuilds the value tag by tag.
+So a parameter `a: variant { A | B }` does not fit a `val` of type `variant { A | B | C }`:
+``initializer of val `b` has wrong type: expected variant { A | B | C }, inferred variant { A | B }.``
+The same holds inside a list or a record, so `list<variant { A }>` does not fit `list<variant { A | B }>`.
+To get the bigger type, write the constructor where the bigger type is declared, as in `val b: variant { A | B | C } = #A;`.
 
 ### Comparable types
 
 `==` and `!=` accept the basic types (`int`, `bool`, `unit`) and records made only of comparable types.
 Lists are never comparable, because Michelson only compares comparable types and a list is not one.
 A variant could be, but it is left out of this delivery: test a variant with `match`.
-Comparability is checked before equality, so `v == #None` reports
+The left operand is checked to be comparable before the right one is inferred, so `v == #None` reports
 ``Cannot compare values of type variant { … } with ==; lists and variants are not comparable (use match for variants).``
-and not a mismatch between two types.
+and not that the type of `#None` cannot be inferred.
+With a constructor on the left, as in `#A == #B`, the left operand cannot be inferred, and that is the error.
 
 ---
 
@@ -326,7 +326,7 @@ After all the cases, the coverage is checked on the whole list:
 - Unless there is a `_`, every tag of the variant must appear: ``match is not exhaustive: missing `B`, `C`; add those cases or a `_` case.``
 
 A case written after a `_` never runs, but it is not a type error.
-The scrutinee of `match (#A(1)) { … }` has only its own tag, so one case is enough.
+The scrutinee is inferred, so a constructor cannot be one: `match (#A(1)) { … }` is rejected with ``Cannot infer the variant type of `#A` ``.
 
 ### List comprehensions
 
