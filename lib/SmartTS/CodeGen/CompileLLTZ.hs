@@ -22,6 +22,10 @@ translateExpression (A.Var   ty name)  = mkExpr (L.Variable (L.Var name)) ty
 translateExpression (A.And ty e1 e2) = translateBinaryExpression e1 e2 ty L.PrimAnd
 translateExpression (A.Or  ty e1 e2) = translateBinaryExpression e1 e2 ty L.PrimOr
 translateExpression (A.Not ty e)     = translateUnaryExpression e ty L.PrimNot
+-- Arithmetic Expressions
+translateExpression (A.Add ty e1 e2) = translateBinaryExpression e1 e2 ty L.PrimAdd
+translateExpression (A.Sub ty e1 e2) = translateBinaryExpression e1 e2 ty L.PrimSub
+translateExpression (A.Mul ty e1 e2) = translateBinaryExpression e1 e2 ty L.PrimMul
 -- Lists Expressions
 translateExpression (A.ListLit ty@(A.TList elemTy) items) = foldr cons nil items
   where
