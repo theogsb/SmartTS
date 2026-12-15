@@ -72,7 +72,8 @@ library
 
     -- Modules included in this library but not exported.
     other-modules:
-        SmartTS.Interpreter.Runtime
+        SmartTS.StorageInit
+      , SmartTS.Interpreter.Runtime
       , SmartTS.Interpreter.Codec
       , SmartTS.Interpreter.Eval
       , SmartTS.Interpreter.Contract

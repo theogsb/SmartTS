@@ -44,7 +44,8 @@ jsonToExprByType (TRecord fieldsT) (Object obj) = do
         Just v  -> do
           ev <- jsonToExprByType ftype v
           Right (fname, ev)
--- Variants: {"Tag": payload}, annotated with the whole variant type, as the type checker does.
+-- Variants: {"Tag": payload}, annotated with the whole declared variant type.
+-- (The type checker annotates `#Tag(e)` with a variant that has only that tag.)
 jsonToExprByType t@(TVariant alts) (Object obj) =
   case KM.toList obj of
     [(k, v)] | Just payloadT <- lookup (toStringKey k) alts ->

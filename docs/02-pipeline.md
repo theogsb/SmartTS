@@ -72,6 +72,10 @@ types:
   variables must be `var` (not `val` or a parameter).
 - `return` expressions match the method's declared return type.
 - `if` and `while` conditions have type `bool`.
+- A method whose return type is not `unit` reaches a `return` on every path.
+- A record literal does not repeat a field name.
+- The `@originate` method writes the whole storage, and writes each part before reading it
+  (`lib/SmartTS/StorageInit.hs`).
 
 Once the type checker succeeds, the contract is guaranteed to be free of the
 errors listed above. The interpreter can skip redundant checks at runtime.
