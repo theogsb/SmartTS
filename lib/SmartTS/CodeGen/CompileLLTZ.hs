@@ -40,6 +40,12 @@ translateExpression (A.ListLit ty@(A.TList elemTy) items) = foldr cons nil items
     nil = L.Expr (L.Prim (L.PrimNil (translateType elemTy)) []) listTy 
     cons item rest = L.Expr (L.Prim L.PrimCons [translateExpression item, rest]) listTy
 translateExpression (A.Cons ty h t) = translateBinaryExpression h t ty L.PrimCons
+translateExpression (A.Concat ty@(A.TList elemTy) xs ys) = L.Expr (L.LetIn rev reversed (consEach (L.Expr (L.Variable rev) listTy) (translateExpression ys))) listTy
+  where
+    listTy = translateType ty
+    rev = L.Var "$rev"
+    empty = L.Expr (L.Prim (L.PrimNil (translateType elemTy)) []) listTy
+    reversed = consEach (translateExpression xs) empty
 
 -- TODO: Write here the translation of the remaining expressions.
 
@@ -119,6 +125,19 @@ translateBinaryExpression left right ty prim = mkExpr (L.Prim prim [left', right
 translateComparison :: A.TypedExpr -> A.TypedExpr -> A.Type -> L.Primitive -> L.Expr
 translateComparison left right ty prim = mkExpr (L.Prim prim [comparison]) ty
   where comparison = translateBinaryExpression left right A.TInt L.PrimCompare
+
+consEach :: L.Expr -> L.Expr -> L.Expr
+consEach source start = L.Expr (L.LetMutIn acc start (L.Expr (L.LetIn (L.Var "_") loop result) listTy)) listTy
+  where
+    listTy = L.exprType start
+    elemTy = case listTy of
+      L.TList t -> t
+      _         -> error "[Impossible] consEach expects a list."
+    acc = L.MutVar "$acc"
+    x = L.Var "$x"
+    push = L.Expr (L.Assign acc (L.Expr (L.Prim L.PrimCons [L.Expr (L.Variable x) elemTy, result]) listTy)) L.TUnit
+    loop   = L.Expr (L.ForEach source (L.LambdaBinder (x, elemTy) push)) L.TUnit
+    result = L.Expr (L.Deref acc) listTy
 
 assert :: Bool -> String -> a -> a
 assert False msg _ = error msg
