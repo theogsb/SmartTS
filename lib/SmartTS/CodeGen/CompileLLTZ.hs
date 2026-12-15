@@ -46,6 +46,18 @@ translateExpression (A.Concat ty@(A.TList elemTy) xs ys) = L.Expr (L.LetIn rev r
     rev = L.Var "$rev"
     empty = L.Expr (L.Prim (L.PrimNil (translateType elemTy)) []) listTy
     reversed = consEach (translateExpression xs) empty
+translateExpression (A.ListComp ty@(A.TList elemTy) body clauses) = L.Expr (L.LetMutIn acc empty (L.Expr (L.LetIn (L.Var "_") (go clauses) (consEach result empty)) listTy)) listTy
+  where
+    listTy = translateType ty
+    acc = L.MutVar "$comp"
+    empty = L.Expr (L.Prim (L.PrimNil (translateType elemTy)) []) listTy
+    result = L.Expr (L.Deref acc) listTy
+    go [] = L.Expr (L.Assign acc (L.Expr (L.Prim L.PrimCons [translateExpression body, result]) listTy)) L.TUnit
+    go (A.CompGen name src : rest) = L.Expr (L.ForEach (translateExpression src) (L.LambdaBinder (L.Var name, sourceElemTy src) (go rest))) L.TUnit
+    go (A.CompGuard cond : rest) = L.Expr (L.IfBool (translateExpression cond) (go rest) (L.Expr L.Skip L.TUnit)) L.TUnit
+    sourceElemTy src = case A.exprAnn src of
+      A.TList t -> translateType t
+      _         -> error "[Impossible] a generator source must be a list."
 
 -- TODO: Write here the translation of the remaining expressions.
 
