@@ -22,6 +22,13 @@ translateExpression (A.Var   ty name)  = mkExpr (L.Variable (L.Var name)) ty
 translateExpression (A.And ty e1 e2) = translateBinaryExpression e1 e2 ty L.PrimAnd
 translateExpression (A.Or  ty e1 e2) = translateBinaryExpression e1 e2 ty L.PrimOr
 translateExpression (A.Not ty e)     = translateUnaryExpression e ty L.PrimNot
+-- Lists Expressions
+translateExpression (A.ListLit ty@(A.TList elemTy) items) = foldr cons nil items
+  where
+    listTy = translateType ty
+    nil = L.Expr (L.Prim (L.PrimNil (translateType elemTy)) []) listTy 
+    cons item rest = L.Expr (L.Prim L.PrimCons [translateExpression item, rest]) listTy
+
 -- TODO: Write here the translation of the remaining expressions.
 
 -- | Translate a SmartTS block (a list of statements) into a nested LLTZ let-expression.
