@@ -32,7 +32,6 @@ data Type = TInt
           | TRecord [(Name, Type)]
           | TList Type
           | TVariant [(Name, Type)]
-          | TNever
   deriving (Eq, Show)
 
 type Name = String
@@ -63,6 +62,8 @@ data Expr a
   | ListLit a [Expr a]
   | ListComp a (Expr a) [CompClause a]
   | VariantCons a Name (Expr a)
+  | Cons    a (Expr a) (Expr a)
+  | Concat  a (Expr a) (Expr a)
   deriving (Eq, Show)
 
 data CompClause a
@@ -97,6 +98,8 @@ exprAnn (Record a _)        = a
 exprAnn (Unit a)            = a
 exprAnn (Call a _ _)        = a
 exprAnn (VariantCons a _ _) = a
+exprAnn (Cons a _ _)        = a
+exprAnn (Concat a _ _)      = a
 
 type MethodBody a = Stmt a
 

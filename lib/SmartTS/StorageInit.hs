@@ -173,6 +173,8 @@ operands (Record _ fields)   = map snd fields
 operands (ListLit _ es)      = es
 operands (VariantCons _ _ p) = [p]
 operands (Call _ _ args)     = args
+operands (Cons _ h t)        = [h, t]
+operands (Concat _ a b)      = [a, b]
 operands (ListComp _ _ _)    = []
 
 -- ---------------------------------------------------------------------------

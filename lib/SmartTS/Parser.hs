@@ -112,8 +112,11 @@ operators =
     , InfixL (Div () <$ symbol "/")
     , InfixL (Mod () <$ symbol "%")
     ]
-  , [ InfixL (Add () <$ symbol "+")
+  , [ InfixL (Add () <$ plusOperator)
     , InfixL (Sub () <$ symbol "-")
+    ]
+  , [ InfixR (Cons () <$ symbol "::")
+    , InfixR (Concat () <$ symbol "++")
     ]
   , [ InfixN (Eq () <$ symbol "==")
     , InfixN (Neq () <$ symbol "!=")
@@ -125,6 +128,10 @@ operators =
   , [ InfixL (And () <$ symbol "&&") ]
   , [ InfixL (Or () <$ symbol "||") ]
   ]
+
+-- | A single @+@: @++@ is list concatenation.
+plusOperator :: Parser Char
+plusOperator = lexeme (try (char '+' <* notFollowedBy (char '+')))
 
 parseTerm :: Parser ParsedExpr
 parseTerm = do

@@ -21,7 +21,7 @@ The suite is grouped into these top-level test groups:
 |-------|---------------|
 | `Parser Tests` | Parsing of contracts, storage, methods, expressions, statements, lists and variants, and error cases |
 | `Type checker` | Type-checking acceptance and rejection of valid and invalid contracts |
-| `Type checker: variant and list values` | Variant equality and printing, `conforms`, `#Tag(e)`, list literals, `==`, well-formed types |
+| `Type checker: variant and list values` | Variant equality and printing, types that do not fit, `#Tag(e)`, list literals, checking against a declared type, whole variant types in the typed tree, `==`, well-formed types |
 | `Type checker: match` | Coverage, bound names and scope of `match` |
 | `Type checker: list comprehension` | Generators, guards, scope of the generator names and the type of the result |
 | `Interpreter` | End-to-end runs of `samples/*.smartts` and the JSON codec for variants |
@@ -31,6 +31,7 @@ The suite is grouped into these top-level test groups:
 | `Return on every path` | Methods that must reach a `return`, and `unit` methods that reach their end |
 | `Type checker: record literals` | Repeated field names are rejected |
 | `Interpreter: lists` | `withLocal`, list literals, comprehensions and the JSON codec for lists, on hand-built typed trees |
+| `Lists: :: and ++` | The two list operators end to end: values, evaluation order, type errors, storage initialization and the `push` and `append` entrypoints of `samples/Lists.smartts` |
 
 The end-to-end tests parse, type-check and run a sample.
 The ones that use `samples/Variants.smartts`, `samples/Lists.smartts` and the `match` contract are the acceptance tests of the type-checking work.

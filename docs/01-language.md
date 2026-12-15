@@ -252,12 +252,14 @@ From highest (evaluated first) to lowest (evaluated last):
 | 1 (highest) | unary `!` |
 | 2 | `*`, `/`, `%` |
 | 3 | `+`, `-` |
-| 4 | `==`, `!=`, `<=`, `>=`, `<`, `>` |
-| 5 | `&&` |
-| 6 (lowest) | `\|\|` |
+| 4 | `::`, `++` |
+| 5 | `==`, `!=`, `<=`, `>=`, `<`, `>` |
+| 6 | `&&` |
+| 7 (lowest) | `\|\|` |
 
-All binary operators at the same level are **left-associative**:
-`1 - 2 - 3` means `(1 - 2) - 3`.
+Arithmetic and boolean operators are **left-associative**: `1 - 2 - 3` means `(1 - 2) - 3`.
+`::` and `++` are **right-associative**, so `1 :: 2 :: xs` means `1 :: (2 :: xs)` and `0 :: xs ++ ys` means `0 :: (xs ++ ys)`.
+Comparisons do not chain: `a == b == c` is a parse error.
 
 Use parentheses to override precedence: `(a + b) * c`.
 
@@ -317,10 +319,33 @@ A comprehension is `[element clause clause …]`. The first clause must be a
 generator (`for name in expression`); later clauses may be generators or
 guards (`if expression`) in any order. `for` and `in` are reserved words.
 
+Two operators build lists from other lists:
+
+| Operator | Meaning | Operand types | Result | Example |
+|----------|---------|---------------|--------|---------|
+| `x :: xs` | Cons: `x` in front of `xs` | `T`, `list<T>` | `list<T>` | `1 :: [2, 3]` is `[1, 2, 3]` |
+| `xs ++ ys` | Concatenation | `list<T>`, `list<T>` | `list<T>` | `[1, 2] ++ [3]` is `[1, 2, 3]` |
+
+Both evaluate the left operand first.
+Under a declared type, `[]` may appear on either side, as in `val xs: list<int> = 1 :: [];`.
+Without one, the left operand decides the type, so `1 :: []` works but `[] ++ [1]` does not: its left operand is a `[]` with no type.
+
 The interpreter evaluates lists and comprehensions, as described in [06-interpreter.md](06-interpreter.md#lists).
 `samples/Lists.smartts` is a complete example.
 The type checker gives a list the type `list<T>`, and a comprehension the type `list<B>`, where `B` is the type of its element expression.
 The rules are in [05-type-checker.md](05-type-checker.md).
+
+`[]` does not say the type of its elements, so it takes the type declared where it appears: a `val` or `var`, the return type, a parameter, or the storage field it is assigned to.
+That type also reaches a `[]` nested in a list, a record or a constructor:
+
+```typescript
+val xs: list<int> = [];                 // list<int>
+val n: list<list<int>> = [[], [1]];     // the inner [] is list<int>
+storage.r = { a: [], n: 1 };            // the field type of storage.r
+```
+
+Where no type is declared, `[]` is an error, as in `[] == []` or `[x + 1 for x in []]`.
+Declare it first: `val e: list<int> = []; … [x + 1 for x in e]`.
 
 ### Variants
 
@@ -335,6 +360,9 @@ match (s) {                          // consume a value (a statement)
 
 A tag without parentheses has payload `unit`. `match` must cover every tag or
 end with `_`.
+Like `[]`, a constructor does not say its whole type, so it takes the variant declared where it appears, as in `storage.last = #Empty;`.
+Where no type is declared, as in `#A == #B` or `match (#A) { … }`, it is an error.
+A variant does not fit where a variant with more tags is declared: `variant { A | B }` and `variant { A | B | C }` are different types.
 The type checker rejects a `match` that misses a tag, repeats a tag, or examines something that is not a variant.
 The rules are in [05-type-checker.md](05-type-checker.md).
 

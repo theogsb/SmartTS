@@ -10,7 +10,6 @@ translateType A.TUnit            = L.TUnit
 translateType (A.TRecord fields) = L.TTuple (L.RowNode (map toLeaf fields))
   where
     toLeaf (name, ty) = L.RowLeaf (Just (L.Label name)) (translateType ty)
-translateType A.TNever = error "TNever has no LLTZ type: `[]` must be annotated before code generation"
 translateType (A.TList t) = L.TList (translateType t)
 translateType (A.TVariant alts) = L.TOr (L.RowNode [L.RowLeaf (Just (L.Label n)) (translateType t) | (n, t) <- alts])
 
@@ -23,6 +22,43 @@ translateExpression (A.Var   ty name)  = mkExpr (L.Variable (L.Var name)) ty
 translateExpression (A.And ty e1 e2) = translateBinaryExpression e1 e2 ty L.PrimAnd
 translateExpression (A.Or  ty e1 e2) = translateBinaryExpression e1 e2 ty L.PrimOr
 translateExpression (A.Not ty e)     = translateUnaryExpression e ty L.PrimNot
+-- Arithmetic Expressions
+translateExpression (A.Add ty e1 e2) = translateBinaryExpression e1 e2 ty L.PrimAdd
+translateExpression (A.Sub ty e1 e2) = translateBinaryExpression e1 e2 ty L.PrimSub
+translateExpression (A.Mul ty e1 e2) = translateBinaryExpression e1 e2 ty L.PrimMul
+-- Comparison Expressions
+translateExpression (A.Eq  ty e1 e2) = translateComparison e1 e2 ty L.PrimEq
+translateExpression (A.Neq ty e1 e2) = translateComparison e1 e2 ty L.PrimNeq
+translateExpression (A.Lt  ty e1 e2) = translateComparison e1 e2 ty L.PrimLt
+translateExpression (A.Lte ty e1 e2) = translateComparison e1 e2 ty L.PrimLe
+translateExpression (A.Gt  ty e1 e2) = translateComparison e1 e2 ty L.PrimGt
+translateExpression (A.Gte ty e1 e2) = translateComparison e1 e2 ty L.PrimGe
+-- Lists Expressions
+translateExpression (A.ListLit ty@(A.TList elemTy) items) = foldr cons nil items
+  where
+    listTy = translateType ty
+    nil = L.Expr (L.Prim (L.PrimNil (translateType elemTy)) []) listTy 
+    cons item rest = L.Expr (L.Prim L.PrimCons [translateExpression item, rest]) listTy
+translateExpression (A.Cons ty h t) = translateBinaryExpression h t ty L.PrimCons
+translateExpression (A.Concat ty@(A.TList elemTy) xs ys) = L.Expr (L.LetIn rev reversed (consEach (L.Expr (L.Variable rev) listTy) (translateExpression ys))) listTy
+  where
+    listTy = translateType ty
+    rev = L.Var "$rev"
+    empty = L.Expr (L.Prim (L.PrimNil (translateType elemTy)) []) listTy
+    reversed = consEach (translateExpression xs) empty
+translateExpression (A.ListComp ty@(A.TList elemTy) body clauses) = L.Expr (L.LetMutIn acc empty (L.Expr (L.LetIn (L.Var "_") (go clauses) (consEach result empty)) listTy)) listTy
+  where
+    listTy = translateType ty
+    acc = L.MutVar "$comp"
+    empty = L.Expr (L.Prim (L.PrimNil (translateType elemTy)) []) listTy
+    result = L.Expr (L.Deref acc) listTy
+    go [] = L.Expr (L.Assign acc (L.Expr (L.Prim L.PrimCons [translateExpression body, result]) listTy)) L.TUnit
+    go (A.CompGen name src : rest) = L.Expr (L.ForEach (translateExpression src) (L.LambdaBinder (L.Var name, sourceElemTy src) (go rest))) L.TUnit
+    go (A.CompGuard cond : rest) = L.Expr (L.IfBool (translateExpression cond) (go rest) (L.Expr L.Skip L.TUnit)) L.TUnit
+    sourceElemTy src = case A.exprAnn src of
+      A.TList t -> translateType t
+      _         -> error "[Impossible] a generator source must be a list."
+
 -- TODO: Write here the translation of the remaining expressions.
 
 -- | Translate a SmartTS block (a list of statements) into a nested LLTZ let-expression.
@@ -97,6 +133,23 @@ translateBinaryExpression :: A.TypedExpr -> A.TypedExpr -> A.Type -> L.Primitive
 translateBinaryExpression left right ty prim = mkExpr (L.Prim prim [left', right']) ty
   where left'  = translateExpression left
         right' = translateExpression right
+
+translateComparison :: A.TypedExpr -> A.TypedExpr -> A.Type -> L.Primitive -> L.Expr
+translateComparison left right ty prim = mkExpr (L.Prim prim [comparison]) ty
+  where comparison = translateBinaryExpression left right A.TInt L.PrimCompare
+
+consEach :: L.Expr -> L.Expr -> L.Expr
+consEach source start = L.Expr (L.LetMutIn acc start (L.Expr (L.LetIn (L.Var "_") loop result) listTy)) listTy
+  where
+    listTy = L.exprType start
+    elemTy = case listTy of
+      L.TList t -> t
+      _         -> error "[Impossible] consEach expects a list."
+    acc = L.MutVar "$acc"
+    x = L.Var "$x"
+    push = L.Expr (L.Assign acc (L.Expr (L.Prim L.PrimCons [L.Expr (L.Variable x) elemTy, result]) listTy)) L.TUnit
+    loop   = L.Expr (L.ForEach source (L.LambdaBinder (x, elemTy) push)) L.TUnit
+    result = L.Expr (L.Deref acc) listTy
 
 assert :: Bool -> String -> a -> a
 assert False msg _ = error msg

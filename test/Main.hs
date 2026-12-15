@@ -20,6 +20,8 @@ import SmartTS.Interpreter
   , originateWithJsonArgs
   )
 import SmartTS.TypeCheck (typeCheckContract)
+import SmartTS.CodeGen.CompileLLTZ (translateType)
+import qualified SmartTS.IR.LLTZ as L
 import Control.Monad.State (runStateT, modify)
 import SmartTS.Interpreter (Runtime (..), Binding (..), EvalM, evalExpr, withLocal)
 
@@ -52,6 +54,7 @@ tests =
     , returnPathTests
     , recordLiteralTests
     , listInterpreterTests
+    , listOperatorTests
     ]
 
 -- Helper function to parse and assert success
@@ -59,6 +62,14 @@ parseSuccess :: String -> (ParsedContract -> Assertion) -> Assertion
 parseSuccess input assertion = case parseContractFromString input of
   Left err      -> assertFailure $ "Parse failed: " ++ show err
   Right contract -> assertion contract
+
+-- | Parse @return expr;@ in a method and hand the returned expression to the assertion.
+parsesReturn :: String -> (ParsedExpr -> Assertion) -> Assertion
+parsesReturn expr assertion =
+  parseSuccess ("contract T { storage: { x: int }; @entrypoint t(): unit { return " ++ expr ++ "; } }") $ \c ->
+    case c of
+      Contract _ _ [MethodDecl _ _ _ _ (SequenceStmt [ReturnStmt e])] -> assertion e
+      _ -> assertFailure ("unexpected contract: " ++ show c)
 
 -- Helper function to parse and assert failure
 parseFailure :: String -> Assertion
@@ -570,8 +581,8 @@ variantAndListValueTests = testGroup "Type checker: variant and list values"
       , testCase "A record with fewer fields does not fit" $
           typeCheckFailure $
             withMethod "r: { a: int, b: int }" "unit" "val s: { a: int } = r; return ();"
-      , testCase "A variant with some of the tags fits one that has them all" $
-          typeCheckSuccess $
+      , testCase "A variant with fewer tags does not fit one with more" $
+          typeCheckFailureWith "expected variant { A | B | C }, inferred variant { A | B }" $
             withMethod "a: variant { A | B }" "unit" "val b: variant { A | B | C } = a; return ();"
       , testCase "A variant with more tags does not fit one with fewer" $
           typeCheckFailureWith "expected variant { A | B }, inferred variant { A | B | C }" $
@@ -582,11 +593,11 @@ variantAndListValueTests = testGroup "Type checker: variant and list values"
       , testCase "The payload of a tag must fit too" $
           typeCheckFailure $
             withMethod "a: variant { A(int) | B }" "unit" "val b: variant { A(bool) | B | C } = a; return ();"
-      , testCase "A list of narrower variants fits a list of wider ones" $
-          typeCheckSuccess $
+      , testCase "A list of narrower variants does not fit a list of wider ones" $
+          typeCheckFailureWith "expected list<variant { A | B | C }>, inferred list<variant { A | B }>" $
             withMethod "q: list<variant { A | B }>" "unit" "val b: list<variant { A | B | C }> = q; return ();"
-      , testCase "A record holding a narrower variant fits a wider one" $
-          typeCheckSuccess $
+      , testCase "A record holding a narrower variant does not fit a wider one" $
+          typeCheckFailureWith "expected {s: variant { A | B | C }}, inferred {s: variant { A | B }}" $
             withMethod "r: { s: variant { A | B } }" "unit" "val t: { s: variant { A | B | C } } = r; return ();"
       , testCase "Every use of a declared type goes through the same rule: return" $
           typeCheckFailureWith "return value has wrong type: expected list<bool>, inferred list<int>" $
@@ -627,29 +638,29 @@ variantAndListValueTests = testGroup "Type checker: variant and list values"
             "contract C { storage: { v: variant { Some(int) | None } }; "
               ++ "@originate init(): unit { storage.v = #None; return (); } }"
       , testCase "The tag is not in the variant" $
-          typeCheckFailureWith "expected variant { Some(int) | None }, inferred variant { Other(int) }" $
+          typeCheckFailureWith "initializer of val `o` uses tag `Other`, which is not part of variant { Some(int) | None }" $
             withMethod "" "unit" "val o: variant { Some(int) | None } = #Other(1); return ();"
       , testCase "The payload has the wrong type" $
-          typeCheckFailureWith "inferred variant { Some(bool) }" $
+          typeCheckFailureWith "payload of `#Some` has wrong type: expected int, inferred bool" $
             withMethod "" "unit" "val x: variant { Some(int) | None } = #Some(true); return ();"
       , testCase "The payload is missing" $
-          typeCheckFailureWith "inferred variant { Some }" $
+          typeCheckFailureWith "payload of `#Some` has wrong type: expected int, inferred unit" $
             withMethod "" "unit" "val x: variant { Some(int) | None } = #Some; return ();"
       , testCase "A payload where none is expected" $
-          typeCheckFailureWith "inferred variant { None(int) }" $
+          typeCheckFailureWith "payload of `#None` has wrong type: expected unit, inferred int" $
             withMethod "" "unit" "val x: variant { Some(int) | None } = #None(1); return ();"
       , testCase "A constructor where an int is expected" $
-          typeCheckFailureWith "return value has wrong type: expected int, inferred variant { A }" $
+          typeCheckFailureWith "return value has wrong type: expected int, found the constructor `#A`" $
             withMethod "" "int" "return #A;"
       , testCase "A wrong tag in a nested constructor" $
           typeCheckFailure $
             withMethod "" "unit" "val o: variant { Wrap(variant { A | B }) | N } = #Wrap(#C); return ();"
       , testCase "A wrong tag as an argument names the argument" $
-          typeCheckFailureWith "argument to `g` has wrong type" $
+          typeCheckFailureWith "argument to `g` uses tag `Other`" $
             "contract C { storage: { x: int }; g(v: variant { Some(int) | None }): unit { return (); } "
               ++ "@entrypoint f(): unit { return g(#Other); } }"
       , testCase "A wrong constructor assigned to the storage" $
-          typeCheckFailureWith "assignment has wrong type" $
+          typeCheckFailureWith "assignment uses tag `Ok`" $
             "contract C { storage: { v: variant { Some(int) | None } }; "
               ++ "@originate init(): unit { storage.v = #Ok(1); return (); } }"
       , testCase "The tags keep their order: a constructor does not reorder them" $
@@ -689,7 +700,7 @@ variantAndListValueTests = testGroup "Type checker: variant and list values"
       , testCase "A list of lists with the same type" $
           typeCheckSuccess $ withMethod "" "unit" "val n: list<list<int>> = [[1, 2], [3]]; return ();"
       , testCase "The element type does not match the annotation" $
-          typeCheckFailureWith "expected list<bool>, inferred list<int>" $
+          typeCheckFailureWith "element 1 of the list literal has wrong type: expected bool, inferred int" $
             withMethod "" "unit" "val b: list<bool> = [1]; return ();"
       , testCase "Mixed element types name the position" $
           typeCheckFailureWith "element 2 of the list literal has wrong type: expected int, inferred bool" $
@@ -698,14 +709,61 @@ variantAndListValueTests = testGroup "Type checker: variant and list values"
           typeCheckFailureWith "element 3 of the list literal has wrong type: expected int, inferred bool" $
             withMethod "" "unit" "val y: list<int> = [1, 2, true]; return ();"
       , testCase "A list where a non-list is expected" $
-          typeCheckFailureWith "expected int, inferred list<never>" $
+          typeCheckFailureWith "expected int, found the empty list `[]`" $
             withMethod "" "unit" "val n: int = []; return ();"
-      , testCase "The first element decides: different constructors do not mix (limitation)" $
-          typeCheckFailureWith "element 2 of the list literal has wrong type: expected variant { A }, inferred variant { B }" $
+      , testCase "Different constructors of the declared variant mix in a list" $
+          typeCheckSuccess $
             withMethod "" "unit" "val xs: list<variant { A | B }> = [#A, #B]; return ();"
-      , testCase "The first element decides: [] first, then a list (limitation)" $
-          typeCheckFailureWith "element 2 of the list literal has wrong type: expected list<never>, inferred list<int>" $
+      , testCase "Under a declared type, [] may come before a list" $
+          typeCheckSuccess $
             withMethod "" "unit" "val xs: list<list<int>> = [[], [1]]; return ();"
+      ]
+
+  , testGroup "Declared type (checkExpr)"
+      [ testCase "[] inside a record element takes the field type, in any position" $
+          typeCheckSuccess $
+            "contract C { storage: { r: list<{ a: list<int> }> }; "
+              ++ "@entrypoint f(): unit { storage.r = [{ a: [] }, { a: [1] }]; return (); } }"
+      , testCase "[] as a payload takes the payload type from the storage field" $
+          typeCheckSuccess $
+            "contract C { storage: { r: variant { Some(list<int>) | None } }; "
+              ++ "@entrypoint f(): unit { storage.r = #Some([]); return (); } }"
+      , testCase "A declared empty list is a valid comprehension source" $
+          typeCheckSuccess $
+            "contract C { storage: { r: list<int> }; "
+              ++ "@entrypoint f(): unit { val e: list<int> = []; storage.r = [x + 1 for x in e]; return (); } }"
+      , testCase "[] with no declared type is an error" $
+          typeCheckFailureWith "Cannot infer the element type of `[]`" $
+            "contract C { storage: { r: bool }; "
+              ++ "@entrypoint f(): unit { storage.r = [] == []; return (); } }"
+      , testCase "A record checked against a declared type rejects a repeated field" $
+          typeCheckFailureWith "Duplicate field `x` in record literal" $
+            withMethod "" "unit" "val q: { x: int } = { x: 1, x: 2 }; return ();"
+      , testCase "The typed tree: [] is annotated with the declared list type" $
+          firstValInitType "val e: list<int> = []; return ();" @?= Right (TList TInt)
+      ]
+
+  , testGroup "Full variant types (no partial types)"
+      [ testCase "The typed tree: a constructor is annotated with the whole declared variant" $
+          firstValInitType "val v: variant { Ok(int) | Err } = #Ok(1); return ();"
+            @?= Right (TVariant [("Ok", TInt), ("Err", TUnit)])
+      , testCase "The LLTZ type of a constructor is an or with every branch" $
+          fmap translateType (firstValInitType "val v: variant { Ok(int) | Err } = #Ok(1); return ();")
+            @?= Right
+              ( L.TOr
+                  (L.RowNode [L.RowLeaf (Just (L.Label "Ok")) L.TInt, L.RowLeaf (Just (L.Label "Err")) L.TUnit])
+              )
+      , testCase "A list of narrower variants is not assignable to a list of wider ones" $
+          typeCheckFailureWith "assignment has wrong type: expected list<variant { A | B }>, inferred list<variant { A }>" $
+            "contract C { storage: { r: list<variant { A | B }> }; "
+              ++ "@entrypoint f(): unit { val x: list<variant { A }> = [#A]; storage.r = x; return (); } }"
+      , testCase "A variant on the left of == is rejected before the right side is looked at" $
+          typeCheckFailureWith "variants are not comparable" $
+            "contract C { storage: { v: variant { A | B } }; "
+              ++ "@entrypoint f(): bool { return storage.v == #B; } }"
+      , testCase "A constructor with no declared type is an error" $
+          typeCheckFailureWith "Cannot infer the variant type of `#A`" $
+            withMethod "" "bool" "return #A == #B;"
       ]
 
   , testGroup "Equality (== and !=)"
@@ -741,7 +799,7 @@ variantAndListValueTests = testGroup "Type checker: variant and list values"
           typeCheckFailureWith "Cannot compare values of type list<int>" $
             withMethod "" "bool" "return [1] == [1];"
       , testCase "The empty list is not comparable either" $
-          typeCheckFailureWith "Cannot compare values of type list<never>" $
+          typeCheckFailureWith "Cannot infer the element type of `[]`" $
             withMethod "q: list<int>" "bool" "return [] == q;"
       , testCase "A list on the right side is refused" $
           typeCheckFailureWith "Cannot compare values of type list<int>" $
@@ -753,7 +811,7 @@ variantAndListValueTests = testGroup "Type checker: variant and list values"
           typeCheckFailureWith "variants are not comparable" $
             withMethod "p: variant { A | B }" "bool" "return p != p;"
       , testCase "A constructor on each side: each side has a type, but a variant is not comparable" $
-          typeCheckFailureWith "Cannot compare values of type variant { Ok(int) }" $
+          typeCheckFailureWith "Cannot infer the variant type of `#Ok`" $
             withMethod "" "bool" "return #Ok(1) == #Ok(1);"
       , testCase "A variable against a constructor says variants are not comparable" $
           typeCheckFailureWith "variants are not comparable" $
@@ -829,8 +887,8 @@ matchTypeTests = testGroup "Type checker: match"
           typeCheckSuccess $
             "contract C { storage: { s: variant { A(int) | B } }; @originate init(): unit { storage.s = #B; return (); } "
               ++ "@entrypoint f(): int { match (storage.s) { A(n) => { return n; } B => { return 0; } } return 0; } }"
-      , testCase "A constructor as scrutinee has only its own tag, so one case is enough" $
-          typeCheckSuccess $
+      , testCase "A constructor as scrutinee needs a declared type" $
+          typeCheckFailureWith "Cannot infer the variant type of `#A`" $
             withMethod "" "int" "match (#A(1)) { A(n) => { return n; } } return 0;"
       , testCase "A case after the wildcard is accepted: it never runs, but it is not a type error" $
           typeCheckSuccess $
@@ -937,8 +995,8 @@ comprehensionTypeTests = testGroup "Type checker: list comprehension"
       , testCase "The body may be a constructor: its partial type fits the declared variant" $
           typeCheckSuccess $
             withMethod "q: list<int>" "unit" "val r: list<variant { Ok(int) | Err }> = [#Ok(x) for x in q]; return ();"
-      , testCase "An empty source is allowed: the element has type never" $
-          typeCheckSuccess $
+      , testCase "An empty literal source needs a declared type" $
+          typeCheckFailureWith "Cannot infer the element type of `[]`" $
             withMethod "" "unit" "val r: list<int> = [x + 1 for x in []]; return ();"
       , testCase "The generator name shadows a parameter only inside the comprehension" $
           typeCheckSuccess $
@@ -999,10 +1057,10 @@ comprehensionTypeTests = testGroup "Type checker: list comprehension"
           typeCheckFailureWith "element 2 of the list literal has wrong type: expected int, inferred bool." $
             withMethod "" "unit" "val r: list<int> = [x for x in [1, true]]; return ();"
       , testCase "The result must fit the declared type" $
-          typeCheckFailureWith "initializer of val `r` has wrong type: expected list<bool>, inferred list<int>." $
+          typeCheckFailureWith "element of the list comprehension has wrong type: expected bool, inferred int." $
             withMethod "q: list<int>" "unit" "val r: list<bool> = [x for x in q]; return ();"
       , testCase "A constructor in the body must still fit the declared variant" $
-          typeCheckFailureWith "expected list<variant { Err }>, inferred list<variant { Ok(int) }>" $
+          typeCheckFailureWith "element of the list comprehension uses tag `Ok`, which is not part of variant { Err }" $
             withMethod "q: list<int>" "unit" "val r: list<variant { Err }> = [#Ok(x) for x in q]; return ();"
       ]
   ]
@@ -1096,6 +1154,39 @@ listTests = testGroup "List Parsing"
         case contract of
           Contract _ _ [MethodDecl _ _ _ _ (SequenceStmt [ReturnStmt (ListLit _ [ListLit _ [CInt _ 1, CInt _ 2], ListLit _ [CInt _ 3]])])] -> return ()
           _ -> assertFailure "Expected ListLit of two ListLits"
+
+  , testCase "Cons and concat: + binds tighter than ::" $
+      parsesReturn "1 + 2 :: xs" $ \e -> case e of
+        Cons _ (Add _ (CInt _ 1) (CInt _ 2)) (Var _ "xs") -> return ()
+        _ -> assertFailure ("unexpected tree: " ++ show e)
+
+  , testCase "Cons and concat: :: groups to the right" $
+      parsesReturn "a :: b :: c" $ \e -> case e of
+        Cons _ (Var _ "a") (Cons _ (Var _ "b") (Var _ "c")) -> return ()
+        _ -> assertFailure ("unexpected tree: " ++ show e)
+
+  , testCase "Cons and concat: ++ groups to the right" $
+      parsesReturn "a ++ b ++ c" $ \e -> case e of
+        Concat _ (Var _ "a") (Concat _ (Var _ "b") (Var _ "c")) -> return ()
+        _ -> assertFailure ("unexpected tree: " ++ show e)
+
+  , testCase "Cons and concat: :: and ++ share a level" $
+      parsesReturn "a :: b ++ c" $ \e -> case e of
+        Cons _ (Var _ "a") (Concat _ (Var _ "b") (Var _ "c")) -> return ()
+        _ -> assertFailure ("unexpected tree: " ++ show e)
+
+  , testCase "Cons and concat: ++ binds tighter than ==" $
+      parsesReturn "a ++ b == c" $ \e -> case e of
+        Eq _ (Concat _ (Var _ "a") (Var _ "b")) (Var _ "c") -> return ()
+        _ -> assertFailure ("unexpected tree: " ++ show e)
+
+  , testCase "Cons and concat: without spaces, ++ is concat and + is add" $
+      parsesReturn "a++b+c" $ \e -> case e of
+        Concat _ (Var _ "a") (Add _ (Var _ "b") (Var _ "c")) -> return ()
+        _ -> assertFailure ("unexpected tree: " ++ show e)
+
+  , testCase "Comparisons do not chain" $
+      parseFailure "contract T { storage: { x: int }; @entrypoint t(): bool { return 1 == 1 == true; } }"
 
   , testCase "List comprehension: guard before generator is rejected" $
       parseFailure "contract T { storage: { x: int }; @entrypoint t(): unit { return [x if x > 0 for x in xs]; } }"
@@ -1261,15 +1352,15 @@ blockScopeTests = testGroup "Interpreter: block scope"
         @?= Right (object ["out" .= (3 :: Int)])
 
   , testCase "a val in a match case does not hide the parameter afterwards" $
-      runBlockScope 7 "match (#A) { A => { val n: bool = false; } } storage.out = n;"
+      runBlockScope 7 "val v: variant { A } = #A; match (v) { A => { val n: bool = false; } } storage.out = n;"
         @?= Right (object ["out" .= (7 :: Int)])
 
   , testCase "a val in a wildcard case does not hide the parameter afterwards" $
-      runBlockScope 7 "match (#A) { _ => { val n: int = 99; } } storage.out = n;"
+      runBlockScope 7 "val v: variant { A } = #A; match (v) { _ => { val n: int = 99; } } storage.out = n;"
         @?= Right (object ["out" .= (7 :: Int)])
 
   , testCase "a val in a case with a binder does not hide the parameter afterwards" $
-      runBlockScope 7 "match (#A(1)) { A(x) => { val n: int = x; } } storage.out = n;"
+      runBlockScope 7 "val v: variant { A(int) } = #A(1); match (v) { A(x) => { val n: int = x; } } storage.out = n;"
         @?= Right (object ["out" .= (7 :: Int)])
 
   , testCase "the local shadows the parameter inside its block" $
@@ -1281,7 +1372,7 @@ blockScopeTests = testGroup "Interpreter: block scope"
         ( "var s: int = 0; var i: int = 0; "
             ++ "if (true) { s = s + 1; } "
             ++ "while (i < n) { val step: int = 10; s = s + step; i = i + 1; } "
-            ++ "match (#A(100)) { A(x) => { s = s + x; } } "
+            ++ "val v: variant { A(int) } = #A(100); match (v) { A(x) => { s = s + x; } } "
             ++ "storage.out = s;"
         )
         @?= Right (object ["out" .= (131 :: Int)])
@@ -1530,6 +1621,16 @@ withMethod :: String -> String -> String -> String
 withMethod params ret body =
   "contract C { storage: { x: int }; @entrypoint f(" ++ params ++ "): " ++ ret ++ " { " ++ body ++ " } }"
 
+-- | The annotated type of the initializer of the first statement, a val, of a 'withMethod' body.
+firstValInitType :: String -> Either String Type
+firstValInitType body =
+  case parseContractFromString (withMethod "" "unit" body) of
+    Left err -> Left (show err)
+    Right c -> case typeCheckContract c of
+      Left err -> Left err
+      Right (Contract _ _ [MethodDecl _ _ _ _ (SequenceStmt (ValDeclStmt _ _ e : _))]) -> Right (exprAnn e)
+      Right other -> Left ("unexpected typed tree: " ++ show other)
+
 runtimeWithLocals :: [(Name, Binding)] -> Runtime
 runtimeWithLocals ls = Runtime
   { rtStorage = Nothing
@@ -1721,6 +1822,97 @@ listInterpreterTests = testGroup "Interpreter: lists"
               exprToJson storage @?= object ["xs" .= [1, 2, 3, 4 :: Int], "grid" .= [[1], [1, 2], [1, 2, 3], [1, 2, 3, 4 :: Int]]]
       ]
   ]
+
+-- | An @originate@ that writes @storage.r@ (of type @ty@) with @expr@.
+-- @mark(d)@ appends the digit @d@ to @storage.s@ and returns it, to observe evaluation order.
+listOperatorContract :: String -> String -> String
+listOperatorContract ty expr =
+  "contract L { storage: { r: " ++ ty ++ ", s: int }; "
+    ++ "@originate init(): unit { storage.s = 0; storage.r = " ++ expr ++ "; return (); } "
+    ++ "@private mark(d: int): int { storage.s = storage.s * 10 + d; return d; } }"
+
+-- | The storage, as JSON, after originating 'listOperatorContract'.
+runListOperator :: String -> String -> Either String Value
+runListOperator ty expr = exprToJson . snd <$> runContract (listOperatorContract ty expr) (object []) []
+
+listOperatorTests :: TestTree
+listOperatorTests = testGroup "Lists: :: and ++"
+  [ testGroup "Values"
+      [ evaluatesTo "cons onto a literal" "list<int>" "1 :: [2, 3]" [1, 2, 3]
+      , evaluatesTo ":: groups to the right, down to a declared []" "list<int>" "1 :: 2 :: []" [1, 2]
+      , evaluatesTo "++ chains" "list<int>" "[1, 2] ++ [3] ++ []" [1, 2, 3]
+      , evaluatesTo "[] on the left of ++" "list<int>" "[] ++ [1]" [1]
+      , evaluatesTo ":: and ++ at the same level, to the right" "list<int>" "0 :: [1] ++ [2]" [0, 1, 2]
+      , evaluatesTo "+ and - bind tighter than ::" "list<int>" "1 + 2 :: [3 - 1]" [3, 2]
+      , evaluatesTo "no spaces: ++ is one operator and + is still +" "list<int>" "1+1 :: [2]++[3]" [2, 2, 3]
+      , testCase "[] as the head of a list of lists" $
+          runListOperator "list<list<int>>" "[] :: [[1]]"
+            @?= Right (object ["r" .= [[] :: [Int], [1]], "s" .= (0 :: Int)])
+      , testCase "constructors take the declared variant on both operators" $
+          runListOperator "list<variant { A | B }>" "#A :: [#B] ++ [#A]"
+            @?= Right
+              ( object
+                  [ "r" .= [object ["A" .= Null], object ["B" .= Null], object ["A" .= Null]]
+                  , "s" .= (0 :: Int)
+                  ]
+              )
+      , evaluatesTo ":: without a declared type, as a generator source" "list<int>" "[x for x in 1 :: [2]]" [1, 2]
+      , evaluatesTo "++ without a declared type, as a generator source" "list<int>" "[x for x in [1] ++ [2]]" [1, 2]
+      , evaluatesTo "without a declared type, the head decides, so [] may be the tail" "list<int>" "[x for x in 1 :: []]" [1]
+      ]
+  , testGroup "Evaluation order: left operand first"
+      [ testCase "::" $
+          runListOperator "list<int>" "mark(1) :: [mark(2)]"
+            @?= Right (object ["r" .= [1, 2 :: Int], "s" .= (12 :: Int)])
+      , testCase "++" $
+          runListOperator "list<int>" "[mark(1)] ++ [mark(2)]"
+            @?= Right (object ["r" .= [1, 2 :: Int], "s" .= (12 :: Int)])
+      ]
+  , testGroup "Type errors"
+      [ rejected "a non-list on the right of ++" "[1] ++ 2"
+          "right operand of ++ has wrong type: expected list<int>, inferred int"
+      , rejected "a non-list on the right of ::" "1 :: 2"
+          "right operand of :: has wrong type: expected list<int>, inferred int"
+      , rejected "a head of the wrong type" "true :: [1]"
+          "left operand of :: has wrong type: expected int, inferred bool"
+      , rejected "a list as the head of a list of ints" "[1] :: [2]"
+          "left operand of :: has wrong type: expected int, found a list literal"
+      , rejected "without a declared type, the head decides, so the tail is the one reported" "[x for x in true :: [1]]"
+          "element 1 of the list literal has wrong type: expected bool, inferred int"
+      , rejected "a non-list on the left of ++, without a declared type" "[x for x in 1 ++ [2]]"
+          "left operand of ++ must be a list, but it has type int."
+      , rejected "without a declared type, the left operand of ++ decides the type, so it cannot be []"
+          "[x for x in [] ++ [1]]"
+          "Cannot infer the element type of `[]`"
+      , testCase "++ binds tighter than ==, and lists are not comparable" $
+          typeCheckFailureWith "lists and variants are not comparable" $
+            listOperatorContract "bool" "[1] ++ [] == [1]"
+      ]
+  , testGroup "Storage initialization"
+      [ testCase ":: reads the field it is about to write" $
+          typeCheckFailureWith "`storage.r` is read before it is initialized" $
+            listOperatorContract "list<int>" "1 :: storage.r"
+      , testCase "++ reads the field it is about to write" $
+          typeCheckFailureWith "`storage.r` is read before it is initialized" $
+            listOperatorContract "list<int>" "storage.r ++ [1]"
+      ]
+  , testGroup "Lists sample (end to end)"
+      [ testCase "push puts the argument in front" $ do
+          src <- readFile "samples/Lists.smartts"
+          fmap (exprToJson . snd) (runContract src listsInit [("push", object ["x" .= (0 :: Int)])])
+            @?= Right (object ["xs" .= [0, 1, 2, 3, 4 :: Int], "grid" .= ([] :: [[Int]])])
+      , testCase "append adds the argument at the end" $ do
+          src <- readFile "samples/Lists.smartts"
+          fmap (exprToJson . snd) (runContract src listsInit [("append", object ["ys" .= [5, 6 :: Int]])])
+            @?= Right (object ["xs" .= [1, 2, 3, 4, 5, 6 :: Int], "grid" .= ([] :: [[Int]])])
+      ]
+  ]
+  where
+    evaluatesTo name ty expr expected =
+      testCase name $
+        runListOperator ty expr @?= Right (object ["r" .= (expected :: [Int]), "s" .= (0 :: Int)])
+    rejected name expr msg =
+      testCase name $ typeCheckFailureWith msg $ listOperatorContract "list<int>" expr
 
 listsInit :: Value
 listsInit = object ["start" .= [1, 2, 3, 4 :: Int]]
