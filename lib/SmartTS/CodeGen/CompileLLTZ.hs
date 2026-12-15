@@ -39,6 +39,7 @@ translateExpression (A.ListLit ty@(A.TList elemTy) items) = foldr cons nil items
     listTy = translateType ty
     nil = L.Expr (L.Prim (L.PrimNil (translateType elemTy)) []) listTy 
     cons item rest = L.Expr (L.Prim L.PrimCons [translateExpression item, rest]) listTy
+translateExpression (A.Cons ty h t) = translateBinaryExpression h t ty L.PrimCons
 
 -- TODO: Write here the translation of the remaining expressions.
 
