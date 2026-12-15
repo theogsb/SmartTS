@@ -26,6 +26,13 @@ translateExpression (A.Not ty e)     = translateUnaryExpression e ty L.PrimNot
 translateExpression (A.Add ty e1 e2) = translateBinaryExpression e1 e2 ty L.PrimAdd
 translateExpression (A.Sub ty e1 e2) = translateBinaryExpression e1 e2 ty L.PrimSub
 translateExpression (A.Mul ty e1 e2) = translateBinaryExpression e1 e2 ty L.PrimMul
+-- Comparison Expressions
+translateExpression (A.Eq  ty e1 e2) = translateComparison e1 e2 ty L.PrimEq
+translateExpression (A.Neq ty e1 e2) = translateComparison e1 e2 ty L.PrimNeq
+translateExpression (A.Lt  ty e1 e2) = translateComparison e1 e2 ty L.PrimLt
+translateExpression (A.Lte ty e1 e2) = translateComparison e1 e2 ty L.PrimLe
+translateExpression (A.Gt  ty e1 e2) = translateComparison e1 e2 ty L.PrimGt
+translateExpression (A.Gte ty e1 e2) = translateComparison e1 e2 ty L.PrimGe
 -- Lists Expressions
 translateExpression (A.ListLit ty@(A.TList elemTy) items) = foldr cons nil items
   where
@@ -107,6 +114,10 @@ translateBinaryExpression :: A.TypedExpr -> A.TypedExpr -> A.Type -> L.Primitive
 translateBinaryExpression left right ty prim = mkExpr (L.Prim prim [left', right']) ty
   where left'  = translateExpression left
         right' = translateExpression right
+
+translateComparison :: A.TypedExpr -> A.TypedExpr -> A.Type -> L.Primitive -> L.Expr
+translateComparison left right ty prim = mkExpr (L.Prim prim [comparison]) ty
+  where comparison = translateBinaryExpression left right A.TInt L.PrimCompare
 
 assert :: Bool -> String -> a -> a
 assert False msg _ = error msg
